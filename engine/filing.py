@@ -871,8 +871,10 @@ def _note(
 
 
 async def _supersede_keys(local: AsyncSession, dossier: DossierModel, latest: ChangeModel) -> None:
-    """An operation has one key: a new key in the draft replaces the one the
-    draft already held, which is notified to nobody."""
+    """An operation has one key at a time: a new key in the draft replaces the
+    one the draft already held from that day on or later, which is notified to
+    nobody. One from an earlier day stays: it applies until the new one."""
+    day = _key_day(latest)
     for older in await local.scalars(
         select(ChangeModel).where(
             ChangeModel.id_community == dossier.id_community,
@@ -882,9 +884,17 @@ async def _supersede_keys(local: AsyncSession, dossier: DossierModel, latest: Ch
             ChangeModel.id != latest.id,
         )
     ):
+        if day and _key_day(older) and _key_day(older) < day:
+            continue
         older.status = int(ChangeStatus.CANCELLED)
         older.payload_json = {**(older.payload_json or {}), "superseded_by": latest.id}
     await local.flush()
+
+
+def _key_day(change: ChangeModel) -> str:
+    """The first day of a key, as crm-backend says it (``start_date``)."""
+    payload = change.payload_json or {}
+    return str(payload.get("start_date") or payload.get("effective_date") or "")[:10]
 
 
 async def _dossier(local: AsyncSession, dossier_id: int | None) -> DossierModel:

@@ -87,6 +87,14 @@ async def _installed(world: World, *, back: bool = False) -> None:
     await world.session.flush()
 
 
+async def _record_ends(world: World, day: D, ean: str = EAN[0]) -> None:
+    """The CRM's record of the meter ends: ``day`` is its first day out, as
+    crm-backend announces the exit."""
+    await world.session.execute(
+        text("UPDATE meter_data SET end_date = :d WHERE ean = :e"), {"d": day - DAY, "e": ean}
+    )
+
+
 async def _off_and_on(world: World) -> None:
     """Off, then on again, two hours before the events of the test's day."""
     await set_subscription(world, active=False, at=NOW - 2 * HOUR)
@@ -317,6 +325,7 @@ class TestTheModuleOffThenOn:
         world = await make_world(db_session)
         await add_meter(world, EAN[0])
         await _service(world).baseline(world.id_community)
+        await _record_ends(world, LATER)
         await route(world, _exit(world, LATER, at=BEFORE))
         await _off_and_on(world)
 
@@ -492,6 +501,7 @@ class TestAPhotoOfAnOlderVersion:
         """Its comeback is not taken as known."""
         world = await make_world(db_session)
         await self._taken(world)
+        await _record_ends(world, LATER)
         result = await route(world, _exit(world, LATER))
         await _send(world, await dossier(world, result.dossiers[0]))
         await _installed(world)

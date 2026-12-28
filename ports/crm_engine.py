@@ -217,6 +217,20 @@ class EngineCrmRead(Protocol):
         waiting): what a change of the community itself is notified for."""
         ...
 
+    async def stays(
+        self, id_community: int, id_sharing_operation: int, ean: str
+    ) -> list[tuple[datetime.date | None, datetime.date | None]]:
+        """The meter's stays in the operation, by the CRM's records at any
+        status but inactive, in order: (first day, last day), None when open.
+        Records that follow each other day after day are one stay."""
+        ...
+
+    async def keys_after(self, id_community: int, *, on: datetime.date) -> list[PhotoKey]:
+        """The approved keys whose first day comes after ``on``, in order: a
+        key approved for a later day, which no photo of ``on`` shows. Not one
+        closed before it began (another approved for the same day since)."""
+        ...
+
 
 _MODULE_STATE_SQL = text(
     "SELECT c.regulator, s.is_active, s.updated_at "
@@ -379,6 +393,15 @@ _STAYS_SQL = text(
     "  AND md.ean = :ean AND md.status <> :inactive "
     "  AND (md.end_date IS NULL OR md.end_date >= :since) "
     "ORDER BY md.start_date NULLS FIRST"
+)
+
+_KEYS_AFTER_SQL = text(
+    "SELECT sok.id_sharing_operation, sok.id_key, ak.name, sok.start_date "
+    "FROM sharing_operation_key sok "
+    "JOIN allocation_key ak ON ak.id = sok.id_key "
+    "WHERE sok.id_community = :id_community AND sok.status = 1 AND sok.start_date > :on "
+    "  AND (sok.end_date IS NULL OR sok.end_date >= sok.start_date) "
+    "ORDER BY sok.id_sharing_operation, sok.start_date, sok.id"
 )
 
 _CURRENT_KEY_SQL = text(
@@ -590,6 +613,45 @@ class SqlEngineCrmRead:
                 return None
             out = max(out, end + datetime.timedelta(days=1))
         return out
+
+    async def stays(
+        self, id_community: int, id_sharing_operation: int, ean: str
+    ) -> list[tuple[datetime.date | None, datetime.date | None]]:
+        records = await self._session.execute(
+            _STAYS_SQL,
+            {
+                "id_community": id_community,
+                "id_sharing_operation": id_sharing_operation,
+                "ean": ean,
+                "inactive": _INACTIVE_METER_DATA,
+                "since": datetime.date.min,
+            },
+        )
+        found: list[tuple[datetime.date | None, datetime.date | None]] = []
+        for start, end in records.tuples():
+            if found:
+                first, last = found[-1]
+                if last is None:
+                    continue  # an open stay goes on
+                if start is None or start <= last + datetime.timedelta(days=1):
+                    found[-1] = (first, None if end is None else max(last, end))
+                    continue
+            found.append((start, end))
+        return found
+
+    async def keys_after(self, id_community: int, *, on: datetime.date) -> list[PhotoKey]:
+        rows = await self._session.execute(
+            _KEYS_AFTER_SQL, {"id_community": id_community, "on": on}
+        )
+        return [
+            PhotoKey(
+                id_sharing_operation=int(row.id_sharing_operation),
+                id_key=int(row.id_key),
+                name=str(row.name),
+                start_date=row.start_date,
+            )
+            for row in rows
+        ]
 
     async def meters_in_operation(
         self,

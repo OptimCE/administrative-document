@@ -58,6 +58,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from engine import photo as found
+from engine import reconcile as retold
 from engine.catalogue import Catalogue, CatalogueEntry, ProcedureDefinition
 from engine.contracts import REMOVAL_KINDS, RegulatorPlugin
 from engine.effects import effect_day
@@ -83,7 +84,7 @@ from engine.steps import (
     steps_of,
 )
 from ports.core_effects import EpisodeWrite
-from ports.crm_engine import TRACKED_STATUSES, CommunityPhoto, EngineCrmRead, Episode
+from ports.crm_engine import TRACKED_STATUSES, CommunityPhoto, EngineCrmRead, Episode, PhotoKey
 from shared.const import (
     ChangeStatus,
     ChangeSubjectType,
@@ -497,9 +498,17 @@ async def ensure_baseline(
     filed = await _filed_subjects(local, period.id_community)
     again = await _confirmed_before(local, period)
     episodes: list[Episode] = []
+    unseen: list[retold.Unseen] = []
+    keys: list[PhotoKey] = []
     if again or unanswered is not None:
         episodes, to_leave = await _known_episodes(local, crm, period.id_community, on=today)
         filed |= {_subject_of(e) for e in [*to_leave, *(() if again else episodes)]}
+        # What the CRM changed of the annexe's plans while the module was off:
+        # told as crm-backend would have, once the photo is written.
+        unseen = await retold.unseen_steps(
+            local, crm, period.id_community, today=today, asked=not again
+        )
+        keys = await retold.unseen_keys(local, crm, period.id_community, today=today)
     if unanswered is not None:
         filed -= {
             (c.subject_type, int(c.id_sharing_operation or 0), c.subject_ref)
@@ -515,6 +524,13 @@ async def ensure_baseline(
             filed,
             await crm.left(period.id_community, tracked, on=today),
         )
+        # The annexe knows what the GRD is told of those: nothing to ask.
+        told = {(_METER, u.operation, u.ean) for u in unseen if u.placed}
+        items = [
+            i
+            for i in items
+            if (i["subject_type"], i["id_sharing_operation"], i["subject_ref"]) not in told
+        ]
     else:
         kind = "first"
         items = _ask_items(plugin.catalogue(), photo, id_community=period.id_community, on=today)
@@ -603,6 +619,11 @@ async def ensure_baseline(
             await _tell_new_day(
                 local, plugin, period, item, new_day, back, now=now, region_of=region_of
             )
+    if unseen or keys:
+        touched = await retold.tell(
+            local, crm, plugin, period, unseen, keys, now=now, region_of=region_of
+        )
+        period.baseline_json = {**(period.baseline_json or {}), retold.RETOLD: touched}
     await local.flush()
     return dict(period.baseline_json)
 

@@ -186,12 +186,31 @@ and this project adheres to
   The exit sent before is read after it: the meter reads leaving, then ended, and nothing is
   filed.
 - **The module turned on again no longer asks about a meter whose exit is still to come**: said
-  not notified, which was the default, a second entry was filed for it. It still does when the
-  CRM took that exit back, or moved it, while the module was off. The old exit then stays where
-  it was: in a draft, leave it out by hand. The meter's next exit is filed. Known limit, to be
-  fixed apart: such an exit moved, then moved or taken back again once the module is on, is no
-  longer followed by an entry on the day the annexe never saw. That day was wrong, but it gave
-  the operator the meter back; with the old exit sent, the operator keeps the meter out.
+  not notified, which was the default, a second entry was filed for it.
+- **What the CRM changed while the module was off, of a step the annexe had planned, is told
+  when the module comes back on**, as the CRM would have told it with the module on: the step
+  taken back on its day, then on its new day if it has one. An exit or an entry still to come
+  (in a draft, deferred or sent), or an exit already in force: in a draft its line goes, or
+  moves to its new day; deferred, it stays deferred on its new day; sent or in force, a
+  corrective draft holds its take-back and its new day; a deferred exit moved keeps its audit
+  line « deferral carried ». Nothing is asked about that meter on the reactivation screen any
+  more, unless the annexe never heard of its entry: then the question stays. Before, the old
+  step stayed: an exit deleted or moved in the CRM reached the operator on its old day unless a
+  manager left it out by hand, and one already sent was never taken back; an entry deleted or
+  moved, or a key approved for a later day, was not told at all. The same goes for a starting
+  state nobody answered before the module went off, for the steps still to come that the CRM
+  deleted or moved to a day still to come: a day gone by, on either side, is the question's,
+  and so is the answer it proposes. A meter deleted from
+  the CRM altogether leaves on its planned day, or on the day the module came back if that is
+  earlier: the day it was deleted went with its records. Only the meter's last step is read:
+  when the CRM's records no longer say which of its stays that step belongs to, it is left as
+  it is.
+- **An exit announced on its own while the meter's exit is planned on another day** moves that
+  exit to the new day, as a correction would. It was read as already known, and the operator
+  kept the first day. A CRM that moves an exit takes it back first, so this came only from the
+  module being off, or a CRM that does not.
+- **A key planned in a draft is no longer replaced by a key for a later day**: both are told,
+  the first applying until the second. Only a key from the same day on replaces it.
 - **A first day corrected in the CRM before this version is installed**, the starting state
   still unanswered: the operator was told that the meter left. It is told of the correction, or
   of the new day alone when it had been told nothing. The next exit of a meter found gone, and

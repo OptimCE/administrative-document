@@ -22,8 +22,8 @@ import json
 import logging
 import uuid
 from collections import Counter
-from collections.abc import Mapping
-from typing import Any, NamedTuple
+from collections.abc import Iterable, Mapping
+from typing import Any, NamedTuple, Protocol
 
 import asyncpg
 from sqlalchemy import delete, select, text
@@ -31,7 +31,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.audit_log import AUDIT_LOG_DEFAULT_SOURCE
-from core.audit_log.actions import AuditAction
+from core.audit_log.actions import AuditAction, AuditActions
 from shared.models.local_models import AuditOutboxModel
 
 logger = logging.getLogger(__name__)
@@ -89,6 +89,46 @@ def stage(
             payload_json=dict(payload),
         )
     )
+
+
+class Note(Protocol):
+    """What filing reports (``engine.filing.FilingNote``)."""
+
+    @property
+    def action(self) -> str: ...
+
+    @property
+    def id_dossier(self) -> int: ...
+
+    @property
+    def payload(self) -> Mapping[str, Any]: ...
+
+
+# What filing reports, as the audit names it.
+NOTE_ACTIONS: dict[str, AuditAction] = {
+    "deferral_carried": AuditActions.CHANGE_DEFERRAL_CARRIED,
+    "deferral_lost": AuditActions.CHANGE_DEFERRAL_LOST,
+}
+
+
+def stage_notes(
+    local: AsyncSession, *, id_community: int, event_id: uuid.UUID, notes: Iterable[Note]
+) -> None:
+    """One audit line per note of the event ``event_id`` filed, on the
+    procedure the change is in, in the caller's transaction."""
+    for note in notes:
+        action = NOTE_ACTIONS.get(note.action)
+        if action is None:
+            continue
+        stage(
+            local,
+            id_community=id_community,
+            key=key_of(event_id, action, note.payload["change"]),
+            action=action,
+            entity_type="dossier",
+            entity_id=str(note.id_dossier),
+            payload={**note.payload, "event_id": str(event_id)},
+        )
 
 
 async def flush(local: AsyncSession, crm: AsyncSession) -> Flushed:

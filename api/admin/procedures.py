@@ -84,6 +84,7 @@ from engine.lifecycle import (
     start_rules,
     supply_piece,
 )
+from engine.reconcile import just_told
 from engine.refiling import NotRefilableError, file_again, refilable, still_so, whole
 from engine.signatures import (
     idempotency_key,
@@ -331,11 +332,16 @@ class ProcedureService:
         state = await self._crm_read.module_state(id_community)
         period = await reconcile_activation(self._local, id_community, state, now=now)
         plugin = plugin_for(self._registry, state.regulator)
+        told: list[int] = []
         if period is not None and plugin is not None:
+            taken = period.baseline_json
             await ensure_baseline(
                 self._local, self._crm_read, plugin, period, now=now, region_of=self._region_of
             )
+            told = just_told(period, taken)
         await self._local.commit()
+        if told:  # what the photo told of the module off
+            await self._after(id_community, told)
         baseline = (period.baseline_json or {}) if period is not None else {}
         return {
             "active": period is not None,

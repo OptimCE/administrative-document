@@ -47,7 +47,6 @@ from nats.js.api import ConsumerConfig
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core import metrics
-from core.audit_log import AuditActions
 from core.database.database import AsyncSessionCRMFactory, AsyncSessionLocalFactory
 from core.queue.helper import subscribe_durable
 from core.realtime import CommunityAudience, Tier, emit
@@ -164,29 +163,12 @@ async def _tell(
     await audit_outbox.flush(local, crm)
 
 
-# What filing reports (``engine.filing.FilingNote``), as the audit names it.
-_NOTE_ACTIONS = {
-    "deferral_carried": AuditActions.CHANGE_DEFERRAL_CARRIED,
-    "deferral_lost": AuditActions.CHANGE_DEFERRAL_LOST,
-}
-
-
 def _stage_audits(local: AsyncSession, event: CoreEvent, result: RoutingResult) -> None:
     """One audit line per note, on the procedure the change is in, in the
     transaction that files it (``shared.audit_outbox``)."""
-    for note in result.notes:
-        action = _NOTE_ACTIONS.get(note.action)
-        if action is None:
-            continue
-        audit_outbox.stage(
-            local,
-            id_community=event.id_community,
-            key=audit_outbox.key_of(event.event_id, action, note.payload["change"]),
-            action=action,
-            entity_type="dossier",
-            entity_id=str(note.id_dossier),
-            payload={**note.payload, "event_id": str(event.event_id)},
-        )
+    audit_outbox.stage_notes(
+        local, id_community=event.id_community, event_id=event.event_id, notes=result.notes
+    )
 
 
 async def _hint(id_community: int, *, changes: Sequence[int], dossiers: Sequence[int]) -> None:

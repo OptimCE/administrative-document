@@ -264,24 +264,26 @@ class TestAMeterInForceThatIsToLeave:
 
     @pytest.mark.parametrize("now", [None, LATER + 9 * DAY], ids=["deleted", "moved"])
     @pytest.mark.parametrize("sent", [False, True])
-    @pytest.mark.parametrize("answer", [Choice.ACTIVE, Choice.NOT_NOTIFIED])
-    async def test_is_when_the_crm_no_longer_has_that_exit(self, db_session, answer, sent, now):
-        """Taken back, or moved, while the module was off: the annexe's own
-        steps say no more where the meter is. Its next exit is filed."""
+    async def test_nor_when_the_crm_no_longer_has_that_exit(self, db_session, sent, now):
+        """Taken back, or moved, while the module was off: the annexe files what
+        the CRM would have said had the module been on (``engine.reconcile``),
+        and asks nothing. Its next exit is filed."""
         world = await make_world(db_session)
         await self._answered(world)
         await _planned_out(world, sent=sent)
         await _left_on(world, now, EAN[1])
         await _off_and_on(world)
 
-        assert await _photographed(world) == {EAN[1]: "added"}
-        await _confirm(world, _choice(world, EAN[1], answer))
+        assert await _photographed(world) == {}
+        back = [("meter_added", str(LATER))] if sent else []
+        moved = [] if now is None else [("meter_removed", str(now))]
+        assert await _lines(world, EAN[1]) == back + moved
         out = LATER + 20 * DAY
         await _left_on(world, out, EAN[1])
         result = await route(world, _exit(world, out, ean=EAN[1], at=NOW - HOUR / 8))
 
         assert result.outcome == EventOutcome.ROUTED
-        assert ("meter_removed", str(out)) in await _lines(world, EAN[1])
+        assert await _lines(world, EAN[1]) == [*back, ("meter_removed", str(out))]
 
     @pytest.mark.parametrize("sent", [False, True])
     async def test_out_since_and_back_unseen_it_is(self, db_session, sent):
@@ -424,6 +426,7 @@ class TestAnOlderPhotoWhoseStepsWereLost:
         world = await make_world(db_session)
         await add_meter(world, EAN[0])
         await _photographed(world)
+        await _left_on(world, LATER, EAN[0])
         await route(world, _exit(world, LATER))
         for question in await asked(world):
             await db_session.delete(question)
@@ -1071,6 +1074,7 @@ class TestAStepSentSinceAnOlderPhoto:
         world = await make_world(db_session)
         await add_meter(world, EAN[0])
         await _photographed(world)
+        await _left_on(world, LATER, EAN[0])
         (exit_,) = (await route(world, _exit(world, LATER))).dossiers
         await _send(world, await dossier(world, exit_))
         await _installed(world)
@@ -1091,6 +1095,7 @@ class TestAStepSentSinceAnOlderPhoto:
         await _off_and_on(world)
         await db_session.execute(text("UPDATE meter_data SET end_date = DATE '2026-10-20'"))
         assert await _photographed(world) == {EAN[0]: "removed"}
+        await add_meter(world, EAN[0], start=LATER)
         (back,) = (await route(world, _entry(world, LATER))).dossiers
         await _send(world, await dossier(world, back))
         await _installed(world)
@@ -1117,20 +1122,25 @@ class TestAStepSentSinceAnOlderPhoto:
         assert await _photographed(world) == {EAN[0]: "present"}
 
     async def test_nor_does_an_exit_undone_unseen_count(self, db_session):
-        """The CRM forgot an exit in force: the entry found is older than it."""
+        """The CRM forgot an exit in force: its take-back is filed when the
+        module comes back (``engine.reconcile``), and the meter is not asked
+        about."""
         world = await make_world(db_session)
         await add_meter(world, EAN[0], start=SINCE)
         await _confirm(world, _choice(world, EAN[0], Choice.ACTIVE, effective_date=SINCE))
-        await route(world, _exit(world, D(2026, 10, 1), at=BEFORE))
+        gone = D(2026, 10, 1)
+        await route(world, _exit(world, gone, at=BEFORE))
         await _posted(world, in_force=True)
         for change in await changes(world):
             change.detected_at = BEFORE
         await _off_and_on(world)
-        assert await _photographed(world) == {EAN[0]: "added"}
+        assert await _photographed(world) == {}
+        assert await _lines(world) == [("meter_added", gone.isoformat())]
+        await _left_on(world, LATER, EAN[0])
         (exit_,) = (await route(world, _exit(world, LATER))).dossiers
         await _send(world, await dossier(world, exit_))
         await _off_and_on(world)
-        await _confirm(world, _choice(world, EAN[0], Choice.NOT_NOTIFIED))
+        assert await _photographed(world) == {}
 
         steps = await steps_of(db_session, world.id_community, world.operation, EAN[0])
         carried = since_photo([s for s in steps if s.carried])

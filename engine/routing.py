@@ -34,6 +34,7 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import logging
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
@@ -57,6 +58,7 @@ from engine.filing import (
     step_announced_again,
 )
 from engine.known_entry import is_known_entry, record
+from engine.reconcile import TAKEN_BACK, just_told
 from engine.steps import (
     ANNOUNCED_FOR,
     GOES_ON_OVER,
@@ -240,6 +242,7 @@ async def _route(
     if plugin is not None:
         # The first event of a period may come before anyone opens the
         # dashboard: the photo is taken here as well.
+        taken = period.baseline_json
         await ensure_baseline(
             local,
             crm,
@@ -248,6 +251,7 @@ async def _route(
             now=now or datetime.datetime.now(datetime.UTC),
             region_of=region_of,
         )
+        filing.corrected += just_told(period, taken)  # what it told of the module off
     if event.occurred_at < period.enabled_at:
         return EventOutcome.BEFORE_ACTIVATION
 
@@ -255,6 +259,13 @@ async def _route(
     if change is None:
         logger.info("core event type %s files nothing here", event.event_type)
         return EventOutcome.NO_PROCEDURE
+    if plugin is not None and (moved := await _moved_unseen(local, event, change)) is not None:
+        back, change = moved
+        result = await route_event(
+            back, local=local, crm=crm, registry=registry, region_of=region_of, now=now
+        )
+        filing.corrected += [*result.dossiers, *result.to_sync]
+        filing.notes += result.notes
     outcome = await _file(event, change, period, local, crm, plugin, region_of, filing)
     correction, complete = correction_of(change.payload), ends_a_correction(change.payload)
     if correction is not None and more_to_come(change.payload):
@@ -379,6 +390,58 @@ async def _goes_on_over(
                 payload[GOES_ON_OVER] = sorted(found[step.id])
             step.change.payload_json = payload
     return [s.change.id_dossier for s in steps if found[s.id] and s.change.id_dossier is not None]
+
+
+async def _moved_unseen(
+    local: AsyncSession, event: CoreEvent, change: DetectedChange
+) -> tuple[CoreEvent, DetectedChange] | None:
+    """An exit said on its own (no correction) while the meter's last step is
+    an exit still to come on another day, no entry between them: that one was
+    moved, and nobody said so. crm-backend moves a step by its take-back and
+    its new day; only a CRM that does not, or a module off at the time, leaves
+    this. Read as already known (``_removal_reflected``), the GRD would keep
+    the first day. Returns the take-back of that exit, to file first, and this
+    exit as its new day: one correction, as crm-backend tells one."""
+    day = _change_day(change)
+    if (
+        change.kind not in REMOVAL_KINDS
+        or correction_of(change.payload) is not None
+        or not _is_a_step(change)
+    ):
+        return None
+    steps = await _steps(local, event, change)
+    if not steps:
+        return None
+    carried = [s for s in steps if s.carried]
+    last = steps[-1]
+    if last.kind in REMOVAL_KINDS and last.carried:
+        last = (moves(carried) or [last])[-1]
+    if (
+        last.kind != change.kind
+        or not last.carried
+        or not last.day
+        or last.day == day
+        or last.change.status == int(ChangeStatus.APPLIED)  # the GRD took it out
+    ):
+        return None
+    low, high = sorted((last.day, day))
+    if any(s.enters and s.day and low <= s.day <= high for s in moves(carried)):
+        return None
+    correction = f"moved-unseen-{event.event_id}"
+    back = dataclasses.replace(
+        event,
+        event_id=uuid.uuid5(event.event_id, "taken back"),
+        event_type=f"operation.{INVERSE[change.kind]}",
+        payload={
+            **event.payload,
+            "effective_date": last.day,
+            "reason": TAKEN_BACK,
+            "correction_id": correction,
+            "correction_last": False,
+        },
+    )
+    told = {**change.payload, "correction_id": correction, "correction_last": True}
+    return back, dataclasses.replace(change, payload=told)
 
 
 def _is_a_step(change: DetectedChange) -> bool:

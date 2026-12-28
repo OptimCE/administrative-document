@@ -46,6 +46,7 @@ from engine.baseline import (
 from engine.contracts import PluginRegistry, RegulatorPlugin, plugin_for
 from engine.effects import sync
 from engine.filing import RegionOf
+from engine.reconcile import just_told
 from ports.core_effects import CoreEffectsPort
 from ports.crm_engine import CommunityModuleState, EngineCrmRead
 from shared.models.local_models import ModuleActivationModel
@@ -92,11 +93,24 @@ class AdminService:
         if plugin is None:
             await self._local.commit()
             return {"status": "not_supported", "regulator": state.regulator}
+        taken = period.baseline_json
         await ensure_baseline(
             self._local, self._crm_read, plugin, period, now=now, region_of=self._region_of
         )
+        told = just_told(period, taken)
         baseline = await as_proposed(self._local, period, now=now)
         await self._local.commit()
+        if told:  # what the photo told of the module off
+            await sync(
+                self._local,
+                self._crm,
+                self._crm_read,
+                self._effects,
+                self._registry,
+                id_community,
+                told,
+                now=now,
+            )
         return _view(period, baseline)
 
     async def confirm_baseline(
@@ -110,12 +124,14 @@ class AdminService:
         if plugin is None:
             await self._local.commit()
             return {"status": "not_supported", "regulator": state.regulator}
+        taken = period.baseline_json
         await ensure_baseline(
             self._local, self._crm_read, plugin, period, now=now, region_of=self._region_of
         )
+        told = just_told(period, taken)
         await self._local.commit()
 
-        touched: list[int] = []
+        touched: list[int] = [*told]
         _state, period, _plugin = await self._period(id_community, now)
         await self._local.refresh(period)
         await ensure_baseline(

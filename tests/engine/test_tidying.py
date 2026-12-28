@@ -1586,6 +1586,10 @@ class TestAMeterWhoseEntryHasNoDay:
         await _put_off(world, draft, D1)
         await _post(world, draft)
         await _told(world, *_corrected(world, "c", ("in", D3, TAKEN_BACK), ("out", D2, TAKEN_BACK)))
+        await world.session.execute(  # the CRM's record, as it now has the meter: out on D1
+            text("UPDATE meter_data SET end_date = :last WHERE ean = :ean"),
+            {"last": D1 - ONE, "ean": EAN[0]},
+        )
         assert await _drafts(world) == [[_out(D1), _in(D3)]]
         at = await self._photographed_again(world) if photo else NOW
 
@@ -1729,6 +1733,7 @@ class TestAMeterWhoseEntryHasNoDay:
         exit_ = await _filed(world, _exit(world, D1))
         await _send(world, exit_)
         await _sync(world, exit_.id)
+        await add_meter(world, EAN[0], start=DAY, end=D1 - ONE)  # the CRM's record of it
         off, on = NOW + datetime.timedelta(hours=1), NOW + datetime.timedelta(hours=2)
         await set_subscription(world, active=False, at=off)
         await route(world, _entry(world, D1, ean=EAN[1], at=off))
@@ -1840,13 +1845,22 @@ class TestWhatWaitedWhenTheBaselineIsAnswered:
         assert held == (await _waiting(world))[1:]
 
     async def _photographed_since(
-        self, world: World, day: datetime.date, *, still: bool = False, sent: bool = False
+        self,
+        world: World,
+        day: datetime.date,
+        *,
+        still: bool = False,
+        sent: bool = False,
+        back: datetime.date | None = None,
     ) -> None:
         """An exit on ``day`` waits (or is ``sent``), of a meter whose entry the
         annexe never heard of; the module goes off and on, and the photo finds
-        the meter. ``still``: the CRM has that exit."""
+        the meter. ``still``: the CRM has that exit; ``back``: and the meter
+        back since that day."""
         await route(world, event(world, "operation.renamed"))  # no meter yet
         await add_meter(world, EAN[0], end=day - datetime.timedelta(days=1) if still else None)
+        if back is not None:
+            await add_meter(world, EAN[0], start=back)
         draft = await _filed(world, _exit(world, day))
         if sent:
             await _send(world, draft)
@@ -1868,18 +1882,19 @@ class TestWhatWaitedWhenTheBaselineIsAnswered:
         assert (_on(told), _on(entry)) == (D2, None)
         assert "announced_again" not in told.payload_json
 
-    async def test_an_exit_the_crm_has_no_more_is_told_before_it(self, world):
-        """Taken back while the module was off: older than the photo, it says no
-        more where the meter is, and the next exit is filed."""
+    async def test_an_exit_the_crm_has_no_more_is_taken_back(self, world):
+        """Taken back while the module was off: the annexe files its take-back
+        when the module comes back (``engine.reconcile``), and the next exit is
+        filed."""
         await self._photographed_since(world, D2)
 
-        assert [_on(c) for c in await _waiting(world)] == [D2, None]
+        assert [_on(c) for c in await _waiting(world)] == [None]
         await _filed(world, _exit(world, D3, at=NOW + datetime.timedelta(hours=3)))
-        assert [_on(c) for c in await _waiting(world)] == [D2, None, D3]
+        assert [_on(c) for c in await _waiting(world)] == [None, D3]
 
     async def test_an_exit_gone_by_before_the_photo_is_told_before_it(self, world):
         """It came back while the module was off."""
-        await self._photographed_since(world, GONE)
+        await self._photographed_since(world, GONE, still=True, back=GONE + 5 * ONE)
 
         assert [_on(c) for c in await _waiting(world)] == [GONE, None]
 
