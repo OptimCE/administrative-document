@@ -781,17 +781,52 @@ class ProcessedEventModel(LocalBase):
     """A core event the consumer handled — its idempotency key.
 
     Written for every event, including those acknowledged without creating
-    anything; ``outcome`` says which (an ``EventOutcome``).
+    anything; ``outcome`` says which (an ``EventOutcome``). ``to_sync``: the
+    procedures the core is yet to be told of, cleared once it was: a worker
+    that dies in between finds them when the event comes back.
+    ``ends_correction``: the correction it was the last event of, in its
+    operation (``<correction_id>:<operation>``), or completed again, replayed
+    after it. Its ``to_sync`` waits while another operation of it is midway.
     """
 
     __tablename__ = "processed_event"
-    __table_args__ = (Index("ix_processed_event_community", "id_community", "processed_at"),)
+    __table_args__ = (
+        Index("ix_processed_event_community", "id_community", "processed_at"),
+        Index(
+            "ix_processed_event_correction",
+            "id_community",
+            "ends_correction",
+            postgresql_where=text("ends_correction IS NOT NULL"),
+        ),
+    )
 
     event_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
     id_community: Mapped[int] = mapped_column(Integer, nullable=False)
     event_type: Mapped[str] = mapped_column(String(64), nullable=False)
     outcome: Mapped[int] = mapped_column(SmallInteger, nullable=False)  # EventOutcome
     processed_at: Mapped[datetime.datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+    to_sync: Mapped[list[int] | None] = mapped_column(ARRAY(Integer))
+    ends_correction: Mapped[str | None] = mapped_column(String(128))
+
+
+class AuditOutboxModel(LocalBase):
+    """An audit line the core does not have yet (``shared.audit_outbox``):
+    written with the change it describes, cleared once ``audit_log`` holds it.
+    """
+
+    __tablename__ = "audit_outbox"
+    __table_args__ = (UniqueConstraint("idempotency_key", name="uq_audit_outbox_key"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id_community: Mapped[int] = mapped_column(Integer, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    action: Mapped[str] = mapped_column(String(128), nullable=False)
+    entity_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    entity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    occurred_at: Mapped[datetime.datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow
     )
 

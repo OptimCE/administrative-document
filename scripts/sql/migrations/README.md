@@ -28,6 +28,9 @@ Migrations are applied manually; they are never run automatically at boot.
 | 3 | `0003_procedures_engine.sql` | procedures engine; July dossiers converted |
 | 4 | `0004_july_lifecycle_removed.sql` | every dossier a procedure: NOT NULLs, strict CHECKs |
 | 5 | `0005_generation_finals.sql` | draft and final versions, pinned templates, a sent piece final in the DB |
+| 6 | `0006_phase4.sql` | reminder ladder, reception address, summary setting, signature requests |
+| 7 | `0007_key_description_v2.sql` | key description v2 in force, the pieces not sent yet moved to it |
+| 8 | `0008_audit_outbox.sql` | what the core is yet to be told of an event, kept with it: audit lines, badges |
 
 `seeds/0001` (the July deadline rules) left this repository with the July code;
 the migrator's released 002 still carries it, so on a fresh install 0003 and

@@ -50,10 +50,20 @@ async def _headers(db_session, world) -> dict[str, str]:
     return gateway_headers(str(auth_id), role="MANAGER")
 
 
-async def _file(world, event_type: str, ean: str, *, member: int = 5) -> int:
+async def _file(
+    world,
+    event_type: str,
+    ean: str,
+    *,
+    member: int = 5,
+    effective: datetime.date | None = None,
+) -> int:
+    """``effective``: the day the CRM says the meter enters or leaves, today
+    by default. A meter takes effect on its own day, never before its
+    procedure's effect date."""
     when = datetime.datetime.now(datetime.UTC) - datetime.timedelta(minutes=5)
     result = await route_event(
-        meter(world, event_type, ean, at=when, member=member),
+        meter(world, event_type, ean, at=when, member=member, effective=effective),
         local=world.session,
         crm=SqlEngineCrmRead(world.session),
         registry=world.registry,
@@ -235,7 +245,7 @@ def _morning(day: datetime.date) -> datetime.datetime:
 async def _signed(client, db_session, world, *, member: int = 5) -> int:
     """A meter added, sent and taken to the signed amendment, all in the past."""
     headers = await _headers(db_session, world)
-    dossier_id = await _file(world, "operation.meter_added", EAN[0], member=member)
+    dossier_id = await _file(world, "operation.meter_added", EAN[0], member=member, effective=SENT)
     await _complete_and_send(client, headers, dossier_id, on=SENT)
     for type_ in (
         "completeness_ack",

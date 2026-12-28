@@ -18,12 +18,27 @@ from __future__ import annotations
 import datetime
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
 from sqlalchemy import bindparam, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.const import FeatureName, RegulatoryStatus
+
+#: (origin procedure, subject type, subject ref, number of the stay there): the
+#: identity of a row, UNIQUE in the core.
+RowKey = tuple[int, int, str, int]
+
+
+class Days(NamedTuple):
+    """The days of a record of a meter in an operation, both included (``last``
+    None: no end). ``since``: the first day of its run, the records there that
+    follow one another without a day out."""
+
+    first: datetime.date
+    last: datetime.date | None
+    since: datetime.date
+
 
 # The statuses in which a subject counts as part of the operation, the same set
 # the core's EXCLUDE constraint guards.
@@ -57,6 +72,9 @@ class PhotoMeter:
     # GRD, 4 waiting for the manager. A waiting meter is photographed too, or
     # it would have no episode, so no status, once the module is on.
     status: int = 1
+    # The first day of its stay in the operation, over the records that follow
+    # each other there: the day the core announced it entered.
+    since: datetime.date | None = None
 
 
 @dataclass(frozen=True)
@@ -87,11 +105,12 @@ class Episode:
     valid_from: datetime.date | None
     valid_to: datetime.date | None
     regulatory_ref: str | None = None
+    # The stays of one meter in one procedure are numbered from 1; a key is 1.
+    episode_no: int = 1
 
     @property
-    def key(self) -> tuple[int, int, str]:
-        """(origin, subject type, subject ref): the row's identity, UNIQUE."""
-        return (self.id_dossier_origin, self.subject_type, self.subject_ref)
+    def key(self) -> RowKey:
+        return (self.id_dossier_origin, self.subject_type, self.subject_ref, self.episode_no)
 
 
 class EngineCrmRead(Protocol):
@@ -99,6 +118,13 @@ class EngineCrmRead(Protocol):
 
     async def community_photo(self, id_community: int, *, on: datetime.date) -> CommunityPhoto:
         """The operations, their meters and approved keys on day ``on``."""
+        ...
+
+    async def left(
+        self, id_community: int, eans: Sequence[str], *, on: datetime.date
+    ) -> dict[tuple[int, str], datetime.date]:
+        """{(operation, EAN): the day after the last day of its records there}
+        for each of these meters' records over before ``on``."""
         ...
 
     async def episodes(self, id_community: int, *, statuses: Sequence[int]) -> list[Episode]:
@@ -123,17 +149,30 @@ class EngineCrmRead(Protocol):
         ...
 
     async def episode_rows(
-        self, id_community: int, keys: Sequence[tuple[int, int, str]]
-    ) -> dict[tuple[int, int, str], Episode]:
-        """The episodes of these (origin, subject type, subject ref) identities
-        that exist, by identity."""
+        self, id_community: int, keys: Sequence[RowKey]
+    ) -> dict[RowKey, Episode]:
+        """Those of these rows that exist."""
+        ...
+
+    async def waiting_records(
+        self, id_community: int, eans: Sequence[str]
+    ) -> dict[tuple[int, str], list[Days]]:
+        """The days of these meters' own records still waiting for the GRD or
+        the manager, by (operation, ean), in order."""
         ...
 
     async def live_episode(
-        self, id_community: int, *, id_sharing_operation: int, subject_type: int, subject_ref: str
+        self,
+        id_community: int,
+        *,
+        id_sharing_operation: int,
+        subject_type: int,
+        subject_ref: str,
+        told: bool = False,
     ) -> Episode | None:
         """The newest episode of a subject in an operation still to notify,
-        pending, authorised, active or leaving: what a removal moves."""
+        pending, authorised, active or leaving: what a removal moves.
+        ``told``: only those the GRD heard of, not the ones to notify."""
         ...
 
     async def active_keys(self, id_community: int, id_sharing_operation: int) -> list[Episode]:
@@ -150,6 +189,21 @@ class EngineCrmRead(Protocol):
     ) -> set[str]:
         """The ``eans`` the CRM attributes to the operation on day ``on``, at
         any status but inactive (one waiting for its GRD is there)."""
+        ...
+
+    async def entering_on(
+        self, id_community: int, id_sharing_operation: int, ean: str, *, since: datetime.date
+    ) -> datetime.date | None:
+        """The first day on or after ``since`` the CRM attributes ``ean`` to
+        the operation (at any status but inactive), or None."""
+        ...
+
+    async def leaving_on(
+        self, id_community: int, id_sharing_operation: int, ean: str, *, since: datetime.date
+    ) -> datetime.date | None:
+        """The first day on or after ``since`` the CRM no longer attributes
+        ``ean`` to the operation (at any status but inactive), or None: it
+        stays."""
         ...
 
     async def current_key(
@@ -189,9 +243,20 @@ _OPERATIONS_SQL = text(
 # One row per meter: its attribution on day `on`, to an operation of the same
 # community, active or waiting (for the GRD or the manager). meter_data is a
 # dated history; the latest slice covering `on` wins.
+# ``since``: a stay begins with a record of another operation, or none, before
+# it, whatever its status (crm-backend's ``crossings``), or after days without.
 _PHOTO_METERS_SQL = text(
+    "WITH records AS ("
+    "  SELECT ean, id_sharing_operation, start_date, "
+    "         LAG(id_sharing_operation) OVER since IS DISTINCT FROM id_sharing_operation "
+    "         OR LAG(end_date) OVER since < start_date - 1 AS enters "
+    "  FROM meter_data WHERE id_community = :id_community "
+    "  WINDOW since AS (PARTITION BY ean ORDER BY start_date, id)) "
     "SELECT DISTINCT ON (md.ean) md.id_sharing_operation, md.ean, md.id_member, md.grd, "
-    "       md.injection_status, md.start_date, md.status "
+    "       md.injection_status, md.start_date, md.status, "
+    "       (SELECT MAX(r.start_date) FROM records r "
+    "        WHERE r.ean = md.ean AND r.id_sharing_operation = md.id_sharing_operation "
+    "          AND r.enters AND r.start_date <= md.start_date) AS since "
     "FROM meter_data md "
     "JOIN sharing_operation so "
     "  ON so.id = md.id_sharing_operation AND so.id_community = md.id_community "
@@ -200,6 +265,15 @@ _PHOTO_METERS_SQL = text(
     "  AND (md.end_date IS NULL OR md.end_date >= :on) "
     "ORDER BY md.ean, md.start_date DESC NULLS LAST, md.id DESC"
 ).bindparams(bindparam("in_operation", expanding=True))
+
+# The day after the last record of a meter in an operation it is in no more.
+_LEFT_SQL = text(
+    "SELECT md.id_sharing_operation, md.ean, MAX(md.end_date) + 1 AS out "
+    "FROM meter_data md "
+    "WHERE md.id_community = :id_community AND md.ean IN :eans "
+    "  AND md.id_sharing_operation IS NOT NULL AND md.end_date < :on "
+    "GROUP BY md.id_sharing_operation, md.ean"
+).bindparams(bindparam("eans", expanding=True))
 
 # The approved key of each operation on day `on` (sharing_operation_key.status 1).
 _PHOTO_KEYS_SQL = text(
@@ -220,7 +294,7 @@ _ACTIVE_COMMUNITIES_SQL = text(
 
 _EPISODE_COLUMNS = (
     "id, id_sharing_operation, subject_type, subject_ref, id_dossier_origin, "
-    "regulatory_status, valid_from, valid_to, regulatory_ref "
+    "episode_no, regulatory_status, valid_from, valid_to, regulatory_ref "
 )
 
 _EPISODES_SQL = text(
@@ -255,6 +329,23 @@ _ACTIVE_KEYS_SQL = text(
 # WAITING_GRD, WAITING_MANAGER), and of one the meter left (INACTIVE).
 _IN_OPERATION_METER_DATA = [1, 3, 4]
 _INACTIVE_METER_DATA = 2
+# Those an ACTIVE row turns active (``align_meter_data_with_regulatory``).
+_WAITING_METER_DATA = [3, 4]
+
+# One write turns those of ONE run active: the records that follow one another
+# without a day out, whatever their status, as that trigger reads them.
+_WAITING_RECORDS_SQL = text(
+    "SELECT id_sharing_operation, ean, start_date, end_date, "
+    "  FIRST_VALUE(start_date) OVER (PARTITION BY id_sharing_operation, ean, run "
+    "    ORDER BY start_date) AS since, status IN :waiting AS waits "
+    "FROM (SELECT *, COUNT(*) FILTER (WHERE start_date <> after) OVER ("
+    "    PARTITION BY id_sharing_operation, ean ORDER BY start_date) AS run "
+    "  FROM (SELECT md.*, LAG(md.end_date) OVER (PARTITION BY md.id_sharing_operation, md.ean "
+    "      ORDER BY md.start_date) + 1 AS after "
+    "    FROM meter_data md WHERE md.id_community = :id_community AND md.ean IN :eans "
+    "      AND md.id_sharing_operation IS NOT NULL) AS record) AS record "
+    "ORDER BY start_date"
+).bindparams(bindparam("eans", expanding=True), bindparam("waiting", expanding=True))
 
 _OPERATIONS_IN_USE_SQL = text(
     "SELECT DISTINCT md.id_sharing_operation FROM meter_data md "
@@ -273,6 +364,22 @@ _IN_OPERATION_SQL = text(
     "  AND (md.start_date IS NULL OR md.start_date <= :on) "
     "  AND (md.end_date IS NULL OR md.end_date >= :on)"
 ).bindparams(bindparam("eans", expanding=True))
+
+_ENTERING_SQL = text(
+    "SELECT MIN(GREATEST(COALESCE(md.start_date, CAST(:since AS DATE)), CAST(:since AS DATE))) "
+    "FROM meter_data md "
+    "WHERE md.id_community = :id_community AND md.id_sharing_operation = :id_sharing_operation "
+    "  AND md.ean = :ean AND md.status <> :inactive "
+    "  AND (md.end_date IS NULL OR md.end_date >= :since)"
+)
+
+_STAYS_SQL = text(
+    "SELECT md.start_date, md.end_date FROM meter_data md "
+    "WHERE md.id_community = :id_community AND md.id_sharing_operation = :id_sharing_operation "
+    "  AND md.ean = :ean AND md.status <> :inactive "
+    "  AND (md.end_date IS NULL OR md.end_date >= :since) "
+    "ORDER BY md.start_date NULLS FIRST"
+)
 
 _CURRENT_KEY_SQL = text(
     "SELECT sok.id_key FROM sharing_operation_key sok "
@@ -348,6 +455,7 @@ class SqlEngineCrmRead:
                 injection_status=row.injection_status,
                 start_date=row.start_date,
                 status=int(row.status),
+                since=row.since,
             )
             for row in await self._session.execute(
                 _PHOTO_METERS_SQL,
@@ -367,6 +475,16 @@ class SqlEngineCrmRead:
         )
         return CommunityPhoto(operations=operations, meters=meters, keys=keys)
 
+    async def left(
+        self, id_community: int, eans: Sequence[str], *, on: datetime.date
+    ) -> dict[tuple[int, str], datetime.date]:
+        if not eans:
+            return {}
+        rows = await self._session.execute(
+            _LEFT_SQL, {"id_community": id_community, "eans": sorted(set(eans)), "on": on}
+        )
+        return {(int(row.id_sharing_operation), str(row.ean)): row.out for row in rows}
+
     async def episodes(self, id_community: int, *, statuses: Sequence[int]) -> list[Episode]:
         if not statuses:
             return []
@@ -376,9 +494,29 @@ class SqlEngineCrmRead:
         )
         return [_episode(row) for row in result]
 
+    async def waiting_records(
+        self, id_community: int, eans: Sequence[str]
+    ) -> dict[tuple[int, str], list[Days]]:
+        if not eans:
+            return {}
+        result = await self._session.execute(
+            _WAITING_RECORDS_SQL,
+            {
+                "id_community": id_community,
+                "eans": sorted(set(eans)),
+                "waiting": _WAITING_METER_DATA,
+            },
+        )
+        found: dict[tuple[int, str], list[Days]] = {}
+        for row in result:
+            if row.waits:
+                days = Days(row.start_date, row.end_date, row.since)
+                found.setdefault((int(row.id_sharing_operation), str(row.ean)), []).append(days)
+        return found
+
     async def episode_rows(
-        self, id_community: int, keys: Sequence[tuple[int, int, str]]
-    ) -> dict[tuple[int, int, str], Episode]:
+        self, id_community: int, keys: Sequence[RowKey]
+    ) -> dict[RowKey, Episode]:
         if not keys:
             return {}
         wanted = set(keys)
@@ -394,7 +532,13 @@ class SqlEngineCrmRead:
         return {e.key: e for e in rows if e.key in wanted}
 
     async def live_episode(
-        self, id_community: int, *, id_sharing_operation: int, subject_type: int, subject_ref: str
+        self,
+        id_community: int,
+        *,
+        id_sharing_operation: int,
+        subject_type: int,
+        subject_ref: str,
+        told: bool = False,
     ) -> Episode | None:
         row = (
             await self._session.execute(
@@ -404,11 +548,48 @@ class SqlEngineCrmRead:
                     "id_sharing_operation": id_sharing_operation,
                     "subject_type": subject_type,
                     "subject_ref": subject_ref,
-                    "statuses": list(range(1, 7)),
+                    "statuses": list(range(2 if told else 1, 7)),
                 },
             )
         ).first()
         return _episode(row) if row is not None else None
+
+    async def entering_on(
+        self, id_community: int, id_sharing_operation: int, ean: str, *, since: datetime.date
+    ) -> datetime.date | None:
+        day = await self._session.scalar(
+            _ENTERING_SQL,
+            {
+                "id_community": id_community,
+                "id_sharing_operation": id_sharing_operation,
+                "ean": ean,
+                "inactive": _INACTIVE_METER_DATA,
+                "since": since,
+            },
+        )
+        return day if isinstance(day, datetime.date) else None
+
+    async def leaving_on(
+        self, id_community: int, id_sharing_operation: int, ean: str, *, since: datetime.date
+    ) -> datetime.date | None:
+        stays = await self._session.execute(
+            _STAYS_SQL,
+            {
+                "id_community": id_community,
+                "id_sharing_operation": id_sharing_operation,
+                "ean": ean,
+                "inactive": _INACTIVE_METER_DATA,
+                "since": since,
+            },
+        )
+        out = since
+        for start, end in stays.tuples():
+            if start is not None and start > out:
+                break
+            if end is None:
+                return None
+            out = max(out, end + datetime.timedelta(days=1))
+        return out
 
     async def meters_in_operation(
         self,
@@ -477,4 +658,5 @@ def _episode(row: Any) -> Episode:
         valid_from=row.valid_from,
         valid_to=row.valid_to,
         regulatory_ref=row.regulatory_ref,
+        episode_no=int(row.episode_no),
     )

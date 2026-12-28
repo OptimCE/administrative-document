@@ -24,3 +24,7 @@ pandas==2.2.3
 openpyxl==3.1.5
 pypdf==5.1.0
 python-docx==1.2.0
+
+# key_description is OptimCE's own layout (jinja-html), so a test renders it: same
+# version as document-generation's.
+jinja2==3.1.4

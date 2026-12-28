@@ -5,6 +5,7 @@ and the community's announcement, once. On the fake regulator, with both added."
 from __future__ import annotations
 
 import datetime
+from collections.abc import Sequence
 from pathlib import Path
 
 from sqlalchemy import text
@@ -31,7 +32,9 @@ from tests.engine.world import (
 D = datetime.date
 
 
-def _asking_plugin(directory: Path) -> FakeRegulator:
+def _asking_plugin(
+    directory: Path, *, absorbs: Sequence[str] = ("meter_added", "meter_removed", "key_changed")
+) -> FakeRegulator:
     """The fake plus FAKE_OPENING (an operation's opening request, which takes
     its operation's meters) and FAKE_ANNOUNCE (the community's creation), both
     asked at baseline."""
@@ -42,7 +45,7 @@ def _asking_plugin(directory: Path) -> FakeRegulator:
         scope="operation",
         recipient="grd_ref",
         handles_change_kinds=["operation_created"],
-        absorbs_change_kinds=["meter_added", "meter_removed", "key_changed"],
+        absorbs_change_kinds=[*absorbs],
         asked_at_baseline=True,
     )
     announce = fake_document("FAKE_COMMUNITY.v1.yaml")

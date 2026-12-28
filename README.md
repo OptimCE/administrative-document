@@ -48,7 +48,9 @@ and result consumers, and the daily jobs — built around four ideas:
   mistake is a new, traced step change — history is never rewritten.
 - **Changes in, deadlines out.** The CRM publishes its changes (a meter added, a
   key approved…) as events; the worker files each one into the open draft of
-  the right type, and the daily jobs open the calendar procedures (the annual
+  the right type (a meter the manager says is already authorised is recorded as
+  active on its past date instead, with nothing to send), and the daily jobs open
+  the calendar procedures (the annual
   report) and chase their deadlines. A clock is catalogue data — "N working days
   or months after this step or that response" — counted on the plugin's holiday
   calendar, movable feasts included.

@@ -59,8 +59,10 @@ from main import app
 # Constants
 # ---------------------------------------------------------------------------
 
-# Must match docker-compose.test.yml: port 5433
-TEST_DATABASE_URL = "postgresql+asyncpg://postgres:postgres@localhost:5433/test_db_be"
+# Must match docker-compose.test.yml: port 5433. ``tests/parallel.py`` runs
+# several processes at once, each on a database of its own.
+_TEST_DATABASE = f"postgres:postgres@localhost:5433/{os.getenv('TEST_DB_NAME', 'test_db_be')}"
+TEST_DATABASE_URL = f"postgresql+asyncpg://{_TEST_DATABASE}"
 
 # Absolute path to scripts/sql/schema.sql — the single source of truth for DDL
 _REPO_ROOT = os.path.join(os.path.dirname(__file__), "..")
@@ -77,6 +79,18 @@ CRM_TEST_SCHEMA_SQL = os.path.normpath(
 # same files a real install loads, so the deadline tests exercise the shipped
 # rules rather than fixtures invented for the test.
 SEEDS_DIR = os.path.normpath(os.path.join(_REPO_ROOT, "scripts", "sql", "seeds"))
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """``TEST_SHARD=k/n`` (``tests/parallel.py``): one test in n. The migration
+    tests make databases of their own, by name: all in the first process."""
+    shard = os.getenv("TEST_SHARD")
+    if not shard:
+        return
+    k, n = (int(part) for part in shard.split("/"))
+    alone = [item for item in items if item.path.name.startswith("test_migration_")]
+    others = [item for item in items if not item.path.name.startswith("test_migration_")]
+    items[:] = [*(alone if k == 0 else []), *others[k::n]]
 
 
 # ---------------------------------------------------------------------------
@@ -151,7 +165,7 @@ def apply_schema(test_db_ready):
     seed_sql = [path.read_text(encoding="utf-8") for path in sorted(Path(SEEDS_DIR).glob("*.sql"))]
 
     async def _apply():
-        conn = await asyncpg.connect("postgresql://postgres:postgres@localhost:5433/test_db_be")
+        conn = await asyncpg.connect(f"postgresql://{_TEST_DATABASE}")
         await conn.execute(schema_sql)
         await conn.execute(crm_test_schema_sql)
         for statement in seed_sql:
@@ -159,7 +173,7 @@ def apply_schema(test_db_ready):
         await conn.close()
 
     async def _teardown():
-        conn = await asyncpg.connect("postgresql://postgres:postgres@localhost:5433/test_db_be")
+        conn = await asyncpg.connect(f"postgresql://{_TEST_DATABASE}")
         await conn.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
         await conn.close()
 
@@ -225,6 +239,29 @@ async def db_session(test_engine) -> AsyncGenerator[AsyncSession, None]:
         yield session
         await session.close()
         await conn.rollback()
+
+
+Sessions = tuple[async_sessionmaker[AsyncSession], async_sessionmaker[AsyncSession]]
+
+
+@pytest_asyncio.fixture
+async def two_databases(test_engine) -> AsyncGenerator[Sessions, None]:
+    """Sessions of the annexe's database and of the core's, on a connection
+    each, as in production: neither sees what the other has not committed."""
+    async with test_engine.connect() as one, test_engine.connect() as other:
+        made = []
+        for connection in (one, other):
+            await connection.begin()
+            made.append(
+                async_sessionmaker(
+                    bind=connection,
+                    expire_on_commit=False,
+                    join_transaction_mode="create_savepoint",
+                )
+            )
+        yield made[0], made[1]
+        await one.rollback()
+        await other.rollback()
 
 
 # ---------------------------------------------------------------------------

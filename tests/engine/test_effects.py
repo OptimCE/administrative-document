@@ -14,6 +14,7 @@ from sqlalchemy import text
 
 from api.admin.service import AdminService
 from engine import effects
+from engine.baseline import Choice, ChoiceIn, item_key
 from engine.catalogue import response_event
 from engine.effects import StepOverride
 from engine.filing import context_of_procedure, refile_change
@@ -28,12 +29,14 @@ from tests.engine.world import (
     EAN,
     NOW,
     World,
+    active_changes,
     add_meter,
     changes,
     dossier,
     event,
     make_world,
     meter,
+    procedures,
     route,
 )
 
@@ -67,7 +70,7 @@ async def _sync(world: World, *ids: int, **kw) -> list:
 async def _rows(world: World) -> list[dict]:
     rows = await world.session.execute(
         text(
-            "SELECT subject_type, subject_ref, id_dossier_origin, regulatory_status, "
+            "SELECT subject_type, subject_ref, id_dossier_origin, episode_no, regulatory_status, "
             " valid_from, valid_to, regulatory_ref FROM regulatory_link_status "
             "WHERE id_community = :c ORDER BY id"
         ),
@@ -76,11 +79,13 @@ async def _rows(world: World) -> list[dict]:
     return [dict(row._mapping) for row in rows]
 
 
-async def _row(world: World, ref: str, *, origin: int | None = None) -> dict:
+async def _row(world: World, ref: str, *, origin: int | None = None, stay: int = 1) -> dict:
     found = [
         r
         for r in await _rows(world)
-        if r["subject_ref"] == ref and (origin is None or r["id_dossier_origin"] == origin)
+        if r["subject_ref"] == ref
+        and (origin is None or r["id_dossier_origin"] == origin)
+        and r["episode_no"] == stay
     ]
     assert len(found) == 1, found
     return found[0]
@@ -88,6 +93,19 @@ async def _row(world: World, ref: str, *, origin: int | None = None) -> dict:
 
 def _state(row: dict) -> tuple:
     return (row["regulatory_status"], row["valid_from"], row["valid_to"], row["regulatory_ref"])
+
+
+async def _written(world: World) -> list[tuple[int, str | None]]:
+    """(status, first day) of every episode written to the core, as audited."""
+    rows = await world.session.execute(
+        text("SELECT payload FROM audit_log WHERE id_community = :c ORDER BY id"),
+        {"c": world.id_community},
+    )
+    return [
+        (int(e["regulatory_status"]), e["valid_from"])
+        for (payload,) in rows
+        for e in (payload or {}).get("episodes") or []
+    ]
 
 
 async def _filed(world: World, core_event) -> DossierModel:
@@ -165,7 +183,7 @@ class TestAnAddition:
         assert row["id_dossier_origin"] == draft.id
         assert _state(row) == (int(RegulatoryStatus.TO_NOTIFY), None, None, str(draft.id))
         (change,) = await changes(world, draft.id)
-        assert change.payload_json["episode"] == {"origin": draft.id}
+        assert change.payload_json["episode"] == {"origin": draft.id, "no": 1}
 
     async def test_it_follows_its_procedure_to_authorised_from_the_effect_date(self, world):
         procedure = await _filed(world, meter(world, "operation.meter_added", EAN[0]))
@@ -415,6 +433,337 @@ class TestWhatCountsAsFiled:
         assert again.outcome == EventOutcome.ROUTED
 
 
+# -- a scheduled change moved to another date --------------------------------------------
+
+FIRST = datetime.date(2026, 12, 1)
+MIDDLE = datetime.date(2027, 1, 15)
+LAST = datetime.date(2027, 3, 1)
+TAKEN_BACK = "configuration_deleted"  # crm-backend's reason for a step it takes back
+
+
+class TestAChangeMovedToAnotherDate:
+    """crm-backend moves a scheduled change by taking back what it announced
+    (on the date it announced, reason ``configuration_deleted``), then
+    announcing it again (``membershipCorrection``). Each event is filed, then
+    the core is told, as the worker does."""
+
+    @staticmethod
+    def _entry(world: World, day: datetime.date, reason: str = "configuration"):
+        return meter(world, "operation.meter_added", EAN[0], effective=day, reason=reason)
+
+    @staticmethod
+    def _exit(world: World, day: datetime.date, reason: str = "configuration"):
+        return meter(world, "operation.meter_removed", EAN[0], effective=day, reason=reason)
+
+    @staticmethod
+    async def _told(world: World, *events) -> list[EventOutcome]:
+        outcomes = []
+        for core_event in events:
+            result = await route(world, core_event)
+            await _sync(world, *result.dossiers)
+            outcomes.append(result.outcome)
+        return outcomes
+
+    @staticmethod
+    async def _standing(world: World) -> list[tuple]:
+        """What each procedure not cancelled, nor already in force, holds,
+        deferred changes included (marked)."""
+        done = (int(ProcedureStatus.CANCELLED), int(ProcedureStatus.IN_FORCE))
+        held = (int(ChangeStatus.ATTACHED), int(ChangeStatus.DEFERRED))
+        return [
+            (
+                ProcedureStatus(p.status),
+                [
+                    (c.kind, c.payload_json["effective_date"])
+                    + (("deferred",) if c.status == int(ChangeStatus.DEFERRED) else ())
+                    for c in await changes(world, p.id)
+                    if c.status in held
+                ],
+            )
+            for p in [await dossier(world, p.id) for p in await procedures(world)]
+            if p.status not in done
+        ]
+
+    @staticmethod
+    async def _defer(world: World, procedure: DossierModel) -> None:
+        (change,) = await active_changes(world, procedure.id)
+        change.status = int(ChangeStatus.DEFERRED)
+        await _sync(world, procedure.id)
+
+    @staticmethod
+    async def _confirm(world: World, *choices: ChoiceIn) -> None:
+        """The baseline confirmed (the core first); no draft is synced."""
+        await AdminService(
+            local_session=world.session,
+            crm_session=world.session,
+            crm_read=SqlEngineCrmRead(world.session),
+            effects=SqlCoreEffects(world.session),
+            registry=world.registry,
+            region_of=lambda _code: 1,
+        ).confirm_baseline(world.id_community, list(choices), actor="user-1")
+
+    @staticmethod
+    async def _sent(world: World, core_event, *, told: bool = True) -> DossierModel:
+        procedure = await _filed(world, core_event)
+        await _sync(world, procedure.id)
+        await _step(world, procedure, "ready")
+        await _step(world, procedure, "sent")
+        if told:
+            await _sync(world, procedure.id)
+        return procedure
+
+    # -- what crm-backend takes back is undone ---------------------------------------
+
+    async def test_a_deferred_entry_is_notified_on_its_new_date(self, world):
+        """It is back in the open draft: the deferral was about the old date."""
+        draft = await _filed(world, self._entry(world, FIRST))
+        await _sync(world, draft.id)
+        await self._defer(world, draft)
+
+        await self._told(world, self._exit(world, FIRST, TAKEN_BACK), self._entry(world, MIDDLE))
+
+        assert await self._standing(world) == [
+            (ProcedureStatus.DRAFT, [("meter_added", MIDDLE.isoformat())])
+        ]
+        assert {c.status for c in await changes(world, draft.id)} == {int(ChangeStatus.CANCELLED)}
+        assert [_state(r)[0] for r in await _rows(world)] == [
+            int(RegulatoryStatus.WITHDRAWN),
+            int(RegulatoryStatus.TO_NOTIFY),
+        ]
+
+    async def test_a_deferred_entry_taken_back_leaves_nothing(self, world):
+        draft = await _filed(world, self._entry(world, FIRST))
+        await _sync(world, draft.id)
+        await self._defer(world, draft)
+
+        await self._told(world, self._exit(world, FIRST, TAKEN_BACK))
+
+        assert await self._standing(world) == []
+        assert _state(await _row(world, EAN[0]))[0] == int(RegulatoryStatus.WITHDRAWN)
+
+    @pytest.mark.parametrize("told", [True, False])
+    @pytest.mark.parametrize("announced", ["configuration", TAKEN_BACK])
+    async def test_an_entry_already_sent_then_moved_is_notified_moved(self, world, told, announced):
+        """The removal that takes it back cannot undo what was sent: the GRD is
+        told the meter does not come on the first date, and comes on the new
+        one. ``told``: the core read the entry's badge, or its write failed.
+        ``announced``: the record edited, or an earlier record deleted (the
+        steps after it are announced again as ``configuration_deleted``)."""
+        await self._sent(world, self._entry(world, FIRST), told=told)
+
+        await self._told(
+            world, self._exit(world, FIRST, TAKEN_BACK), self._entry(world, MIDDLE, announced)
+        )
+
+        assert await self._standing(world) == [
+            (ProcedureStatus.SENT, [("meter_added", FIRST.isoformat())]),
+            (
+                ProcedureStatus.DRAFT,
+                [("meter_removed", FIRST.isoformat()), ("meter_added", MIDDLE.isoformat())],
+            ),
+        ]
+
+    @pytest.mark.parametrize("told", [True, False])
+    async def test_an_entry_already_sent_removed_and_put_back_the_same_day_stays_alone(
+        self, world, told
+    ):
+        await self._sent(world, self._entry(world, FIRST), told=told)
+
+        await self._told(world, self._exit(world, FIRST), self._entry(world, FIRST))
+
+        assert await self._standing(world) == [
+            (ProcedureStatus.SENT, [("meter_added", FIRST.isoformat())])
+        ]
+        assert _state(await _row(world, EAN[0]))[0] == int(RegulatoryStatus.PENDING_GRD)
+
+    async def test_an_exit_the_core_was_not_told_takes_its_new_date(self, world):
+        await _active(world, EAN[0])
+        await _filed(world, self._exit(world, FIRST))  # its badge was never written
+        assert _state(await _row(world, EAN[0]))[0] == int(RegulatoryStatus.ACTIVE)
+
+        outcomes = [
+            (await route(world, e)).outcome
+            for e in (self._entry(world, FIRST, TAKEN_BACK), self._exit(world, MIDDLE))
+        ]
+
+        assert outcomes == [EventOutcome.ROUTED] * 2
+        assert await self._standing(world) == [
+            (ProcedureStatus.DRAFT, [("meter_removed", MIDDLE.isoformat())])
+        ]
+
+    async def test_a_deferred_exit_is_notified_on_its_new_date(self, world):
+        await _active(world, EAN[0])
+        draft = await _filed(world, self._exit(world, FIRST))
+        await _sync(world, draft.id)
+        await self._defer(world, draft)
+
+        await self._told(world, self._entry(world, FIRST, TAKEN_BACK), self._exit(world, MIDDLE))
+
+        assert await self._standing(world) == [
+            (ProcedureStatus.DRAFT, [("meter_removed", MIDDLE.isoformat())])
+        ]
+        assert _state(await _row(world, EAN[0]))[0] == int(RegulatoryStatus.LEAVING)
+
+    @pytest.mark.parametrize("told", [True, False])
+    async def test_an_exit_already_sent_then_undone_files_the_entry_again(self, world, told):
+        await _active(world, EAN[0])
+        await self._sent(world, self._exit(world, FIRST), told=told)
+
+        await self._told(world, self._entry(world, FIRST, TAKEN_BACK))
+
+        assert await self._standing(world) == [
+            (ProcedureStatus.SENT, [("meter_removed", FIRST.isoformat())]),
+            (ProcedureStatus.DRAFT, [("meter_added", FIRST.isoformat())]),
+        ]
+
+    async def test_an_exit_in_a_draft_undone_after_the_baseline_is_confirmed(self, db_session):
+        """The baseline's own record of the meter, written at confirmation,
+        is not an addition that answers the removal."""
+        world = await make_world(db_session)
+        await add_meter(world, EAN[0])
+        draft = await _filed(world, self._exit(world, FIRST))
+        await self._confirm(world)
+
+        outcomes = await self._told(world, self._entry(world, FIRST, TAKEN_BACK))
+
+        assert outcomes == [EventOutcome.ROUTED]
+        assert await self._standing(world) == []
+        assert (await dossier(world, draft.id)).status == ProcedureStatus.CANCELLED
+        assert _state(await _row(world, EAN[0]))[0] == int(RegulatoryStatus.ACTIVE)
+
+    async def test_an_exit_in_a_draft_moved_after_the_baseline_is_confirmed(self, db_session):
+        world = await make_world(db_session)
+        await add_meter(world, EAN[0])
+        await _filed(world, self._exit(world, FIRST))
+        await self._confirm(world)
+
+        await self._told(world, self._entry(world, FIRST, TAKEN_BACK), self._exit(world, MIDDLE))
+
+        assert await self._standing(world) == [
+            (ProcedureStatus.DRAFT, [("meter_removed", MIDDLE.isoformat())])
+        ]
+        assert _state(await _row(world, EAN[0]))[0] == int(RegulatoryStatus.LEAVING)
+
+    @pytest.mark.parametrize("reason", ["configuration", "meter_deleted"])
+    async def test_an_entry_without_a_date_and_a_dated_exit_are_both_told(self, db_session, reason):
+        """An addition the baseline filed ("not notified") carries no date: it
+        comes before every dated step, and the exit is told after it. Only the
+        meter deleted, with its history, undoes it."""
+        world = await make_world(db_session)
+        await add_meter(world, EAN[0])
+        await self._confirm(
+            world, ChoiceIn(item_key(1, world.operation, EAN[0]), Choice.NOT_NOTIFIED)
+        )
+        (filed,) = [c for c in await changes(world) if c.status == int(ChangeStatus.ATTACHED)]
+        assert (filed.kind, filed.payload_json["effective_date"]) == ("meter_added", None)
+
+        await self._told(world, self._exit(world, MIDDLE, reason))
+
+        if reason == "meter_deleted":
+            assert await self._standing(world) == []
+            assert (await dossier(world, filed.id_dossier)).status == ProcedureStatus.CANCELLED
+            return
+        steps = [("meter_added", None), ("meter_removed", MIDDLE.isoformat())]
+        assert await self._standing(world) == [(ProcedureStatus.DRAFT, steps)]
+
+    # -- a move of its own is not a take-back ------------------------------------------
+
+    @pytest.mark.parametrize("deferred", [False, True])
+    async def test_a_re_entry_after_an_exit_in_a_draft_is_notified_with_it(self, world, deferred):
+        """Out on the first date, back on a later one: the GRD hears of the gap.
+        An exit deferred keeps its comeback waiting with it: the draft never
+        notifies the comeback without the exit it answers."""
+        await _active(world, EAN[0])
+        draft = await _filed(world, self._exit(world, FIRST))
+        await _sync(world, draft.id)
+        if deferred:
+            await self._defer(world, draft)
+
+        await self._told(world, self._entry(world, MIDDLE))
+
+        held = ("deferred",) if deferred else ()
+        assert await self._standing(world) == [
+            (
+                ProcedureStatus.DRAFT,
+                [
+                    ("meter_removed", FIRST.isoformat(), *held),
+                    ("meter_added", MIDDLE.isoformat(), *held),
+                ],
+            )
+        ]
+
+    async def test_an_exit_between_a_sent_entry_and_a_re_entry_stays(self, world):
+        await self._sent(world, self._entry(world, FIRST))
+
+        await self._told(world, self._exit(world, MIDDLE), self._entry(world, LAST))
+
+        assert await self._standing(world) == [
+            (ProcedureStatus.SENT, [("meter_added", FIRST.isoformat())]),
+            (
+                ProcedureStatus.DRAFT,
+                [("meter_removed", MIDDLE.isoformat()), ("meter_added", LAST.isoformat())],
+            ),
+        ]
+
+    async def test_an_entry_and_a_later_exit_in_one_draft_are_both_notified(self, world):
+        await self._told(world, self._entry(world, FIRST), self._exit(world, MIDDLE))
+
+        assert await self._standing(world) == [
+            (
+                ProcedureStatus.DRAFT,
+                [("meter_added", FIRST.isoformat()), ("meter_removed", MIDDLE.isoformat())],
+            )
+        ]
+
+    async def test_a_deleted_meter_takes_back_its_entry_in_a_draft(self, world):
+        await self._told(world, self._entry(world, FIRST), self._exit(world, DAY, "meter_deleted"))
+
+        assert await self._standing(world) == []
+
+    # -- what the core then reads, and what is still skipped -----------------------------
+
+    async def test_a_removal_sent_before_the_baseline_leaves_the_comeback_its_own_row(
+        self, db_session
+    ):
+        """The removal found no row to move: the row of the addition that
+        answers it is not one, from its sending to its entry in force."""
+        world = await make_world(db_session)
+        await add_meter(world, EAN[0])  # on the photo, the baseline not confirmed
+        removal = await _filed(world, self._exit(world, FIRST))
+        await _to_signed(world, removal)
+        back = await _filed(world, self._entry(world, MIDDLE))
+        await _sync(world, removal.id, back.id)
+        await _step(world, back, "ready")
+        await _step(world, back, "sent")
+        await _sync(world, removal.id, back.id)
+        assert _state(await _row(world, EAN[0]))[0] == int(RegulatoryStatus.PENDING_GRD)
+        await _answer(world, back, "review_ack")
+        await _answer(world, back, "approval")
+        await _answer(world, back, "signed_return", day=LATER)
+
+        await _in_force(world, removal)
+        await _in_force(world, back)
+
+        assert _state(await _row(world, EAN[0])) == (
+            int(RegulatoryStatus.ACTIVE),
+            back.effective_date,
+            None,
+            str(back.id),
+        )
+
+    async def test_a_duplicate_after_the_comeback_went_in_force_is_still_skipped(self, world):
+        await _active(world, EAN[0])
+        await self._sent(world, self._exit(world, FIRST))
+        back = await _filed(world, self._entry(world, MIDDLE))
+        effective = await _to_signed(world, back, day=LATER)
+        await _in_force(world, back)
+
+        # On a day the core has it active: only the removal could let it through.
+        again = await route(world, self._entry(world, effective))
+
+        assert again.outcome == EventOutcome.ALREADY_REFLECTED
+
+
 # -- keys ------------------------------------------------------------------------------
 
 
@@ -547,6 +896,97 @@ class TestTheCoresConstraint:
             int(RegulatoryStatus.LEAVING),
             int(RegulatoryStatus.PENDING_GRD),
         ]
+
+    @staticmethod
+    def _dated(
+        world: World,
+        origin: int,
+        status: RegulatoryStatus,
+        start: datetime.date | None,
+        end: datetime.date | None,
+        ean: str = EAN[0],
+    ) -> EpisodeWrite:
+        return EpisodeWrite(
+            id_sharing_operation=world.operation,
+            subject_type=1,
+            subject_ref=ean,
+            id_dossier_origin=origin,
+            regulatory_status=status,
+            valid_from=start,
+            valid_to=end,
+        )
+
+    async def test_three_rows_of_one_meter_written_in_the_order_the_constraint_takes(self, world):
+        """A pending row (no dates: every day) turning authorised from its day,
+        beside two rows of the meter turning authorised before and after it:
+        listed in any order, the pending one must go first. Checked against
+        the core's own EXCLUDE (the port's check and the constraint)."""
+        d1, d2, d3 = DAY + 30 * ONE, DAY + 60 * ONE, DAY + 90 * ONE
+        port = SqlCoreEffects(world.session)
+        await port.apply(
+            world.id_community,
+            [
+                self._dated(world, 1, RegulatoryStatus.LEAVING, d1, d2 - ONE),
+                self._dated(world, 2, RegulatoryStatus.PENDING_GRD, None, None),
+                self._dated(world, 3, RegulatoryStatus.TO_NOTIFY, None, None),
+            ],
+            audit_payload={},
+        )
+
+        await effects.push(
+            world.session,
+            port,
+            world.id_community,
+            [
+                self._dated(world, 1, RegulatoryStatus.AUTHORIZED, d1, d2 - ONE),
+                self._dated(world, 3, RegulatoryStatus.AUTHORIZED, d3, None),
+                self._dated(world, 2, RegulatoryStatus.AUTHORIZED, d2, d3 - ONE),
+            ],
+            audit_payload={},
+        )
+
+        assert sorted(
+            (r["id_dossier_origin"], r["regulatory_status"], r["valid_from"], r["valid_to"])
+            for r in await _rows(world)
+        ) == [
+            (1, int(RegulatoryStatus.AUTHORIZED), d1, d2 - ONE),
+            (2, int(RegulatoryStatus.AUTHORIZED), d2, d3 - ONE),
+            (3, int(RegulatoryStatus.AUTHORIZED), d3, None),
+        ]
+
+    async def test_a_refusal_in_the_middle_of_a_batch_writes_nothing(self, world):
+        """The first guarded write goes, a later one no order lets through: the
+        batch is refused, every EAN that could not go named, and nothing of it
+        is left in the core (the untracked write before it neither)."""
+        d1 = DAY + 30 * ONE
+        port = SqlCoreEffects(world.session)
+        await port.apply(
+            world.id_community,
+            [
+                self._dated(world, 1, RegulatoryStatus.ACTIVE, d1, None),
+                self._dated(world, 5, RegulatoryStatus.ACTIVE, d1, None, ean=EAN[1]),
+            ],
+            audit_payload={},
+        )
+        await world.session.commit()
+        before = await _rows(world)
+
+        with pytest.raises(EffectConflictError) as refused:
+            await effects.push(
+                world.session,
+                port,
+                world.id_community,
+                [
+                    self._dated(world, 4, RegulatoryStatus.ENDED, d1 - 20 * ONE, d1 - 11 * ONE),
+                    self._dated(world, 2, RegulatoryStatus.AUTHORIZED, d1 - 10 * ONE, d1 - ONE),
+                    self._dated(world, 3, RegulatoryStatus.AUTHORIZED, d1 + 5 * ONE, None),
+                    self._dated(world, 6, RegulatoryStatus.PENDING_GRD, None, None, ean=EAN[1]),
+                ],
+                audit_payload={},
+            )
+
+        assert refused.value.subjects == sorted([EAN[0], EAN[1]])
+        assert await _rows(world) == before
 
     async def test_pending_in_a_second_operation_while_active_in_the_first_is_refused(self, world):
         other = await create_sharing_operation(

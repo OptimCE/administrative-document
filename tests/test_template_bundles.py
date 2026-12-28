@@ -16,6 +16,7 @@ does not render anything itself.
 
 from __future__ import annotations
 
+import datetime
 import json
 import pathlib
 import re
@@ -24,7 +25,7 @@ import pytest
 
 from domain import cwape_labels as labels
 from domain import prefill
-from ports.crm_core import CommunityContext
+from ports.crm_core import AllocationKey, CommunityContext, KeyIteration, KeyShare
 from shared.const import Region
 
 openpyxl = pytest.importorskip("openpyxl", reason="workbook inspection needs openpyxl")
@@ -34,8 +35,8 @@ BUNDLE_ROOT = (
     pathlib.Path(__file__).resolve().parents[1] / "document-templates" / "administrative-document"
 )
 
-BUNDLES = sorted(p for p in BUNDLE_ROOT.glob("*/v1") if (p / "manifest.json").is_file())
-BUNDLE_IDS = [p.parent.name for p in BUNDLES]
+BUNDLES = sorted(p for p in BUNDLE_ROOT.glob("*/v*") if (p / "manifest.json").is_file())
+BUNDLE_IDS = [f"{p.parent.name}/{p.name}" for p in BUNDLES]
 
 _COMMUNITY = CommunityContext(
     id_community=1, name="CER Test", regulator="BE-WAL-CWAPE", region=Region.WAL
@@ -55,7 +56,7 @@ def bundle(request) -> pathlib.Path:
 
 def test_there_is_a_bundle_for_every_registered_form():
     """A tripwire: silently losing a bundle would silently lose a doc_type."""
-    assert len(BUNDLES) == 12, [p.parent.name for p in BUNDLES]
+    assert len({p.parent.name for p in BUNDLES}) == 12, BUNDLE_IDS
 
 
 class TestDocxTemplatesAreTheOfficialConvention:
@@ -210,6 +211,59 @@ class TestTheHtmlTemplatesUseOnlyWhatTheyRequire:
         assert required <= seeded, f"required but never seeded: {required - seeded}"
 
 
+class TestTheKeyDescriptionPrintsItsParts:
+    """OptimCE's own layout, so nothing but these tests checks what it prints.
+    Rendered as document-generation renders it (jinja-html, StrictUndefined)."""
+
+    _BUNDLE = BUNDLE_ROOT / "key_description" / "v2"
+
+    def _cells(self, *shares: KeyShare, typed: dict[int, object] | None = None) -> list[str]:
+        """The « Part » cells of a two-iteration key: its iterations', then `shares`'
+        (iteration 2). `typed` is what the reviewer wrote over a share, by index."""
+        jinja2 = pytest.importorskip("jinja2", reason="rendering the layout needs jinja2")
+        key = AllocationKey(
+            name="Clé",
+            description="",
+            since=datetime.date(2026, 12, 22),
+            iterations=(
+                KeyIteration(number=1, share=1 / 3),
+                KeyIteration(number=2, share=2 / 3, consumers=shares),
+            ),
+        )
+        data = prefill.build_snapshot(
+            prefill.DOC_TYPE_KEY_DESCRIPTION, community=_COMMUNITY, operation_name="Op", key=key
+        )
+        for index, value in (typed or {}).items():
+            data["key_shares"][index]["part"] = value
+        environment = jinja2.Environment(
+            loader=jinja2.FileSystemLoader(str(self._BUNDLE)),
+            autoescape=True,
+            undefined=jinja2.StrictUndefined,
+        )
+        html = environment.get_template(_manifest(self._BUNDLE)["entrypoint"]).render(data=data)
+        return re.findall(r'<td class="part">(.*?)</td>', html)
+
+    def test_a_pro_rata_share_is_the_word_and_a_fixed_one_a_percentage(self):
+        cells = self._cells(KeyShare("A", 0.3333), KeyShare("B", -1.0), KeyShare("C", 0.0))
+
+        assert cells == ["33,33 %", "100 %", "33,33 %", labels.PRORATA_KEY_LABEL, "0 %"]
+
+    def test_what_the_reviewer_types_is_printed(self):
+        """The review form sends a cell as text, and an emptied one as null."""
+        cells = self._cells(
+            *(KeyShare(name, -1.0) for name in "ABCD"),
+            typed={0: "33,3", 1: "40", 2: "à fixer <b>", 3: None},
+        )
+
+        assert cells[2:] == ["33,3 %", "40 %", "à fixer &lt;b&gt;", "—"]
+
+    def test_the_crms_code_for_pro_rata_is_refused_as_a_number(self):
+        """What an API older than this version still sends: refused, not printed."""
+        items = _manifest(self._BUNDLE)["required_fields"]["properties"]["key_shares"]["items"]
+
+        assert items["properties"]["part"]["minimum"] == 0
+
+
 class TestLabelsStillMatchTheDropdowns:
     """``domain.cwape_labels`` is a contract with the form, not a display choice."""
 
@@ -237,6 +291,19 @@ class TestLabelsStillMatchTheDropdowns:
                         if isinstance(cell.value, str)
                     ]
         return allowed
+
+    @pytest.mark.parametrize("form", ["sharing_notification", "sharing_modification"])
+    def test_the_pro_rata_key_is_the_sharing_forms_own_word(self, form):
+        reader = pypdf.PdfReader(str(BUNDLE_ROOT / form / "v1" / "template.pdf"))
+        offered = {
+            str(option)
+            for field in (reader.get_fields() or {}).values()
+            if field.get("/FT") == "/Ch"
+            for option in field.get("/Opt", ())
+        }
+        word = labels.PRORATA_KEY_LABEL
+
+        assert f"Clé {word[0].lower()}{word[1:]}" in offered
 
     def test_grid_operators_are_all_offered(self):
         bundle = BUNDLE_ROOT / "annex6_sharing_form" / "v1"

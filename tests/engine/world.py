@@ -11,7 +11,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import ColumnElement, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from engine.catalogue_sync import sync_plugin
@@ -49,7 +49,9 @@ async def make_world(
     regulator: str | None = None,
     active: bool = True,
     activated_at: datetime.datetime = ACTIVATED,
+    local: AsyncSession | None = None,
 ) -> World:
+    """``local``: the annexe's database, when it is not the CRM's session too."""
     plugin = plugin or FakeRegulator()
     community = await create_community(session)
     await session.execute(
@@ -60,7 +62,7 @@ async def make_world(
         session, id_community=community.id, is_active=active, updated_at=activated_at
     )
     operation = await create_sharing_operation(session, id_community=community.id, name="Op Centre")
-    await sync_plugin(session, plugin)
+    await sync_plugin(local or session, plugin)
     return World(session, community.id, operation, plugin, build_registry([plugin]))
 
 
@@ -109,19 +111,27 @@ def meter(
     grd: str = "ORES",
     injection: int | None = None,
     at: datetime.datetime = NOW,
+    effective: datetime.date | None = None,
+    reason: str = "configuration",
 ) -> CoreEvent:
+    """``effective`` is the day the CRM says the meter enters or leaves, the
+    day of the event by default. ``reason`` is crm-backend's
+    ``MeterMembershipReason``: ``configuration`` (a move),
+    ``configuration_deleted`` (a record was deleted in the CRM: both the step
+    taken back and the later steps announced again carry it) or
+    ``meter_deleted`` (the meter itself is deleted)."""
     return event(
         world,
         event_type,
         payload={
             "ean": ean,
-            "effective_date": at.date().isoformat(),
+            "effective_date": (effective or at.date()).isoformat(),
             "id_member": member,
             "grd": grd,
             "injection_status": injection,
             "status": 1,
             "id_sharing_operation": world.operation,
-            "reason": "configuration",
+            "reason": reason,
         },
         at=at,
     )
@@ -196,8 +206,8 @@ async def add_meter(
     await world.session.execute(
         text(
             "INSERT INTO meter_data (ean, id_member, id_sharing_operation, status, "
-            " injection_status, grd, start_date, end_date, id_community) "
-            "VALUES (:ean, :member, :op, :status, :injection, :grd, :start, :end, :c)"
+            " client_type, injection_status, grd, start_date, end_date, id_community) "
+            "VALUES (:ean, :member, :op, :status, 1, :injection, :grd, :start, :end, :c)"
         ),
         {
             "ean": ean,
@@ -234,7 +244,19 @@ async def add_key(
 
 
 async def changes(world: World, dossier_id: int | None = None) -> list[ChangeModel]:
-    stmt = select(ChangeModel).where(ChangeModel.id_community == world.id_community)
+    """What was filed: not what a photo still asks (``asked``)."""
+    return await _changes(world, dossier_id, ChangeModel.status != int(ChangeStatus.PENDING))
+
+
+async def asked(world: World) -> list[ChangeModel]:
+    """The steps a baseline's photo found and no manager answered about."""
+    return await _changes(world, None, ChangeModel.status == int(ChangeStatus.PENDING))
+
+
+async def _changes(
+    world: World, dossier_id: int | None, which: ColumnElement[bool]
+) -> list[ChangeModel]:
+    stmt = select(ChangeModel).where(ChangeModel.id_community == world.id_community, which)
     if dossier_id is not None:
         stmt = stmt.where(ChangeModel.id_dossier == dossier_id)
     rows = list(await world.session.scalars(stmt.order_by(ChangeModel.id)))

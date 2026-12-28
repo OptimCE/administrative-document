@@ -99,7 +99,7 @@ class TestAPieceSaysWhereItStands:
         detail = await _get(client, headers, dossier_id)
 
         key = _piece(detail, "key_description")
-        assert (key["template"], key["template_version"]) == ("key_description", 1)
+        assert (key["template"], key["template_version"]) == ("key_description", 2)
         assert _piece(detail, "dso_amendment")["template"] is None  # received: never rendered
 
     async def test_a_newer_form_in_force_is_flagged(self, client, db_session):

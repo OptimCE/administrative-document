@@ -39,8 +39,14 @@ import pytest
 SERVICE_ROOT = Path(__file__).resolve().parents[1]
 
 # worker.main imports the other two, but naming them keeps a failure pointing at
-# the guilty module rather than at the entry point.
-WORKER_MODULES = ["worker.main", "worker.scheduler", "worker.engine_jobs"]
+# the guilty module rather than at the entry point. worker.repair_stranded is
+# run by hand in the worker container (``python -m``).
+WORKER_MODULES = [
+    "worker.main",
+    "worker.scheduler",
+    "worker.engine_jobs",
+    "worker.repair_stranded",
+]
 
 # Top-level distributions `requirements/worker.txt` does not install. The first
 # three come with fastapi/uvicorn; `jose` and `auth0` are api.txt-only too, and

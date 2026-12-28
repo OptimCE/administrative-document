@@ -28,6 +28,7 @@ from tests.engine.world import (
     EAN,
     NOW,
     active_changes,
+    add_meter,
     changes,
     dossier,
     event,
@@ -192,6 +193,224 @@ class TestAfterSending:
         assert [c.kind for c in await active_changes(world, second.dossiers[0])] == [
             "meter_removed"
         ]
+
+
+async def _defer(world, dossier_id: int, ean: str) -> ChangeModel:
+    """ "Reporter à la prochaine démarche", as ``procedures.defer_change`` does."""
+    (change,) = [c for c in await active_changes(world, dossier_id) if c.subject_ref == ean]
+    change.status = int(ChangeStatus.DEFERRED)
+    await world.session.flush()
+    return change
+
+
+async def _present(session, *eans: str):
+    """A world whose CRM already holds these meters: the baseline photographs
+    them and waits to be confirmed."""
+    world = await make_world(session)
+    for ean in eans:
+        await add_meter(world, ean)
+    return world
+
+
+class TestAMeterComingBack:
+    """The core takes back what it announced, then announces it again (a date
+    moved, a meter removed then put back). The addition undoes a removal still
+    in a draft, however well the annexe knows the meter otherwise."""
+
+    async def test_it_undoes_a_removal_in_a_draft_before_the_baseline_is_confirmed(
+        self, db_session
+    ):
+        world = await _present(db_session, EAN[0])
+        removed = await route(world, meter(world, "operation.meter_removed", EAN[0]))
+
+        back = await route(world, meter(world, "operation.meter_added", EAN[0], at=LATER))
+
+        assert back.outcome == EventOutcome.ROUTED
+        assert [c.status for c in await changes(world)] == [ChangeStatus.CANCELLED] * 2
+        assert (await dossier(world, removed.dossiers[0])).status == ProcedureStatus.CANCELLED
+
+    async def test_its_exit_moved_before_the_baseline_is_confirmed_takes_the_new_date(
+        self, db_session
+    ):
+        world = await _present(db_session, EAN[0])
+        first, then = D(2026, 12, 1), D(2027, 1, 15)
+        await route(world, meter(world, "operation.meter_removed", EAN[0], effective=first))
+
+        await route(
+            world,
+            meter(
+                world,
+                "operation.meter_added",
+                EAN[0],
+                effective=first,
+                reason="configuration_deleted",
+            ),
+        )
+        moved = await route(world, meter(world, "operation.meter_removed", EAN[0], effective=then))
+
+        assert moved.outcome == EventOutcome.ROUTED
+        (exit_,) = await active_changes(world, moved.dossiers[0])
+        assert (exit_.kind, exit_.payload_json["effective_date"]) == (
+            "meter_removed",
+            then.isoformat(),
+        )
+        live = [p for p in await procedures(world) if p.status != ProcedureStatus.CANCELLED]
+        assert [p.id for p in live] == [moved.dossiers[0]]
+
+    @pytest.mark.parametrize("deferred", [False, True])
+    async def test_an_addition_already_filed_is_still_skipped(self, db_session, deferred):
+        world = await make_world(db_session)
+        first = await route(world, meter(world, "operation.meter_added", EAN[0]))
+        if deferred:
+            await _defer(world, first.dossiers[0], EAN[0])
+
+        again = await route(world, meter(world, "operation.meter_added", EAN[0], at=LATER))
+
+        assert again.outcome == EventOutcome.ALREADY_REFLECTED
+        assert await _count(db_session, ChangeModel) == 1
+
+    async def test_an_addition_already_sent_is_still_skipped(self, db_session):
+        world = await make_world(db_session)
+        first = await route(world, meter(world, "operation.meter_added", EAN[0]))
+        await _send(world, first.dossiers[0])
+
+        again = await route(world, meter(world, "operation.meter_added", EAN[0], at=LATER))
+
+        assert again.outcome == EventOutcome.ALREADY_REFLECTED
+
+    async def test_one_on_the_photo_is_still_skipped_once_its_removal_is_undone(self, db_session):
+        world = await _present(db_session, EAN[0], EAN[1])
+        await route(world, meter(world, "operation.meter_removed", EAN[0]))
+        await route(world, meter(world, "operation.meter_added", EAN[0], at=LATER))
+
+        for ean in EAN[:2]:
+            again = await route(world, meter(world, "operation.meter_added", ean, at=LATER))
+            assert again.outcome == EventOutcome.ALREADY_REFLECTED
+
+    async def test_another_meters_removal_does_not_let_it_through(self, db_session):
+        world = await _present(db_session, EAN[0], EAN[1])
+        await route(world, meter(world, "operation.meter_removed", EAN[1]))
+
+        again = await route(world, meter(world, "operation.meter_added", EAN[0], at=LATER))
+
+        assert again.outcome == EventOutcome.ALREADY_REFLECTED
+
+    @pytest.mark.parametrize("known", ["on_the_photo", "entry_sent"])
+    async def test_once_its_removal_is_sent_it_is_filed_again(self, db_session, known):
+        """What was sent cannot be undone: the GRD is told the meter is back."""
+        if known == "on_the_photo":
+            world = await _present(db_session, EAN[0])
+        else:
+            world = await make_world(db_session)
+            entry = await route(world, meter(world, "operation.meter_added", EAN[0]))
+            await _send(world, entry.dossiers[0])
+        removed = await route(world, meter(world, "operation.meter_removed", EAN[0], at=LATER))
+        await _send(world, removed.dossiers[0])
+
+        back = await route(world, meter(world, "operation.meter_added", EAN[0], at=LATER))
+        twice = await route(world, meter(world, "operation.meter_added", EAN[0], at=LATER))
+
+        assert back.outcome == EventOutcome.ROUTED
+        assert (await dossier(world, removed.dossiers[0])).status == ProcedureStatus.SENT
+        assert [c.kind for c in await active_changes(world, back.dossiers[0])] == ["meter_added"]
+        assert twice.outcome == EventOutcome.ALREADY_REFLECTED
+
+    async def test_undoing_a_deferred_change_keeps_the_draft_another_one_waits_on(self, db_session):
+        world = await make_world(db_session)
+        first = await route(world, meter(world, "operation.meter_added", EAN[0]))
+        await route(world, meter(world, "operation.meter_added", EAN[1]))
+        for ean in EAN[:2]:
+            await _defer(world, first.dossiers[0], ean)
+
+        await route(world, meter(world, "operation.meter_removed", EAN[0], at=LATER))
+
+        draft = await dossier(world, first.dossiers[0])
+        assert draft.status == ProcedureStatus.DRAFT
+        assert [(c.subject_ref, c.status) for c in await changes(world, draft.id)] == [
+            (EAN[0], ChangeStatus.CANCELLED),
+            (EAN[1], ChangeStatus.DEFERRED),
+            (EAN[0], ChangeStatus.CANCELLED),
+        ]
+
+
+class TestOnlyATakeBackUndoes:
+    """A change cancels its inverse in a draft only when it takes back the
+    same move: the same effective date; on another date, only the deletion of
+    the meter (``meter_deleted``)."""
+
+    async def test_an_exit_on_another_date_is_notified_with_the_entry(self, db_session):
+        world = await make_world(db_session)
+        first = await route(world, meter(world, "operation.meter_added", EAN[0]))
+
+        later = D(2027, 3, 1)
+        await route(
+            world, meter(world, "operation.meter_removed", EAN[0], at=LATER, effective=later)
+        )
+
+        assert [(c.kind, c.status) for c in await changes(world)] == [
+            ("meter_added", ChangeStatus.ATTACHED),
+            ("meter_removed", ChangeStatus.ATTACHED),
+        ]
+        assert {c.id_dossier for c in await changes(world)} == {first.dossiers[0]}
+
+    async def test_a_deleted_meter_undoes_it_whatever_its_date(self, db_session):
+        world = await make_world(db_session)
+        await route(world, meter(world, "operation.meter_added", EAN[0]))
+
+        await route(
+            world,
+            meter(
+                world,
+                "operation.meter_removed",
+                EAN[0],
+                at=LATER,
+                effective=D(2027, 3, 1),
+                reason="meter_deleted",
+            ),
+        )
+
+        assert [c.status for c in await changes(world)] == [ChangeStatus.CANCELLED] * 2
+
+    async def test_a_step_announced_again_after_a_deletion_is_a_move(self, db_session):
+        """Records [this operation from D0][another from D1][none from D3];
+        the second deleted, the first reopened: crm-backend takes back the exit
+        on D1, then announces the exit on D3, both ``configuration_deleted``.
+        The stay from D0 to D3 is notified."""
+        world = await make_world(db_session)
+        d0, d1, d3 = D(2026, 12, 1), D(2027, 1, 15), D(2027, 3, 1)
+
+        def step(kind: str, day: datetime.date, reason: str):
+            return meter(world, f"operation.meter_{kind}", EAN[0], effective=day, reason=reason)
+
+        await route(world, step("added", d0, "configuration"))
+        await route(world, step("removed", d1, "configuration"))
+        await route(world, step("added", d1, "configuration_deleted"))
+        await route(world, step("removed", d3, "configuration_deleted"))
+
+        assert [
+            (c.kind, c.payload_json["effective_date"], c.status) for c in await changes(world)
+        ] == [
+            ("meter_added", d0.isoformat(), ChangeStatus.ATTACHED),
+            ("meter_removed", d1.isoformat(), ChangeStatus.CANCELLED),
+            ("meter_added", d1.isoformat(), ChangeStatus.CANCELLED),
+            ("meter_removed", d3.isoformat(), ChangeStatus.ATTACHED),
+        ]
+
+    async def test_undoing_a_deferred_change_leaves_a_ready_draft_ready(self, db_session):
+        """What it notifies did not change: no step back, nothing stale."""
+        world = await make_world(db_session)
+        first = await route(world, meter(world, "operation.meter_added", EAN[0]))
+        await route(world, meter(world, "operation.meter_added", EAN[1]))
+        await _defer(world, first.dossiers[0], EAN[1])
+        draft = await dossier(world, first.dossiers[0])
+        ctx = await context_for(db_session, world.plugin, "FAKE_CHANGE", 1)
+        await move_to_step(db_session, ctx, draft, "ready", day=NOW.date())
+
+        await route(world, meter(world, "operation.meter_removed", EAN[1], at=LATER))
+
+        draft = await dossier(world, draft.id)
+        assert (draft.status, draft.step) == (ProcedureStatus.READY, "ready")
+        assert [c.subject_ref for c in await active_changes(world, draft.id)] == [EAN[0]]
 
 
 class TestTheDraftFollowsItsChanges:

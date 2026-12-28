@@ -53,4 +53,10 @@ class AuditActions:
     BASELINE_CONFIRMED: Final[AuditAction] = "administrative_document.baseline.confirmed"
     CHANGE_DEFERRED: Final[AuditAction] = "administrative_document.change.deferred"
     CHANGE_EXCLUDED: Final[AuditAction] = "administrative_document.change.excluded"
+    # A deferred change the CRM moved (taken back, then announced again, both
+    # events carrying one correction_id) came back deferred, as it was.
+    CHANGE_DEFERRAL_CARRIED: Final[AuditAction] = "administrative_document.change.deferral_carried"
+    # The same, from a crm-backend whose events carry no correction_id: the
+    # change came back attached, its deferral lost.
+    CHANGE_DEFERRAL_LOST: Final[AuditAction] = "administrative_document.change.deferral_lost"
     DEADLINE_RULE_SAVED: Final[AuditAction] = "administrative_document.deadline_rule.saved"

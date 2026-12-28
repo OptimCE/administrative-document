@@ -6,6 +6,7 @@ router, then the routes act on them.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 
 import pytest
@@ -17,6 +18,7 @@ from engine.calendar import WorkingCalendar
 from engine.routing import route_event
 from ports.crm_engine import SqlEngineCrmRead
 from regulators.cwape.plugin import CwapePlugin
+from shared.const import ChangeStatus
 from shared.models.local_models import DeadlineModel, StatusEventModel
 from tests.conftest import create_sharing_operation, gateway_headers
 from tests.engine.world import EAN, make_world, meter
@@ -41,11 +43,16 @@ async def _headers(db_session, world, role: str = "MANAGER") -> dict[str, str]:
     return gateway_headers(str(auth_id), role=role)
 
 
-async def _file(world, event_type: str, ean: str, **kw) -> int:
+async def _file(world, event_type: str, ean: str, *, correction: str | None = None, **kw) -> int:
     """A meter event through the router, as the worker files it."""
     when = datetime.datetime.now(datetime.UTC) - datetime.timedelta(minutes=5)
+    core_event = meter(world, event_type, ean, at=when, **kw)
+    if correction is not None:
+        core_event = dataclasses.replace(
+            core_event, payload={**core_event.payload, "correction_id": correction}
+        )
     result = await route_event(
-        meter(world, event_type, ean, at=when, **kw),
+        core_event,
         local=world.session,
         crm=SqlEngineCrmRead(world.session),
         registry=world.registry,
@@ -346,6 +353,309 @@ class TestChanges:
         assert [
             c["subject_ref"] for c in (await _get(client, headers, next_draft["id"]))["changes"]
         ] == [EAN[1]]
+
+    async def test_excluding_the_rest_keeps_the_draft_a_deferred_change_waits_on(
+        self, client, db_session
+    ):
+        world = await _world(db_session)
+        headers = await _headers(db_session, world)
+        dossier_id = await _file(world, "operation.meter_removed", EAN[0])
+        await _file(world, "operation.meter_removed", EAN[1])
+        listed = (await _get(client, headers, dossier_id))["changes"]
+        by_ean = {c["subject_ref"]: c["id"] for c in listed}
+        deferred = await client.post(
+            f"/admin/dossiers/{dossier_id}/changes/{by_ean[EAN[0]]}/defer", headers=headers
+        )
+        assert deferred.status_code == 200, deferred.text
+
+        excluded = await client.post(
+            f"/admin/dossiers/{dossier_id}/changes/{by_ean[EAN[1]]}/exclude",
+            json={"reason": "a correction, not a removal"},
+            headers=headers,
+        )
+
+        assert excluded.status_code == 200, excluded.text
+        assert excluded.json()["data"]["step"] == "draft"
+        # Cancelled by a person, it hands the deferred change to the next draft.
+        cancelled = await client.post(
+            f"/admin/dossiers/{dossier_id}/transition",
+            json={"to_step": "cancelled", "reason": "nothing left to notify now"},
+            headers=headers,
+        )
+        assert cancelled.status_code == 200, cancelled.text
+        todo = (await client.get("/admin/inbox", headers=headers)).json()["data"]["groups"]["todo"]
+        (next_draft,) = todo
+        assert [
+            c["subject_ref"] for c in (await _get(client, headers, next_draft["id"]))["changes"]
+        ] == [EAN[0]]
+
+
+class TestAComebackAndTheExitItAnswers:
+    """A draft never notifies a meter's comeback without the exit it answers
+    (nor an exit without the entry it follows): deferring or excluding one
+    takes the other along, and a deferred pair moves on together."""
+
+    OUT_ON = datetime.date(2027, 1, 15)
+    BACK_ON = datetime.date(2027, 3, 1)
+
+    async def _pair(self, world) -> int:
+        dossier_id = await _file(world, "operation.meter_removed", EAN[0], effective=self.OUT_ON)
+        again = await _file(world, "operation.meter_added", EAN[0], effective=self.BACK_ON)
+        assert again == dossier_id
+        return dossier_id
+
+    @staticmethod
+    async def _by_kind(client, headers, dossier_id: int) -> dict[str, dict]:
+        return {c["kind"]: c for c in (await _get(client, headers, dossier_id))["changes"]}
+
+    async def test_deferring_the_exit_defers_its_comeback(self, client, db_session):
+        world = await _world(db_session)
+        headers = await _headers(db_session, world)
+        dossier_id = await self._pair(world)
+        exit_id = (await self._by_kind(client, headers, dossier_id))["meter_removed"]["id"]
+
+        response = await client.post(
+            f"/admin/dossiers/{dossier_id}/changes/{exit_id}/defer", headers=headers
+        )
+
+        assert response.status_code == 200, response.text
+        by_kind = await self._by_kind(client, headers, dossier_id)
+        assert {k: c["status"] for k, c in by_kind.items()} == {
+            "meter_removed": int(ChangeStatus.DEFERRED),
+            "meter_added": int(ChangeStatus.DEFERRED),
+        }
+
+    async def test_deferring_the_comeback_leaves_the_exit(self, client, db_session):
+        world = await _world(db_session)
+        headers = await _headers(db_session, world)
+        dossier_id = await self._pair(world)
+        back_id = (await self._by_kind(client, headers, dossier_id))["meter_added"]["id"]
+
+        response = await client.post(
+            f"/admin/dossiers/{dossier_id}/changes/{back_id}/defer", headers=headers
+        )
+
+        assert response.status_code == 200, response.text
+        by_kind = await self._by_kind(client, headers, dossier_id)
+        assert {k: c["status"] for k, c in by_kind.items()} == {
+            "meter_removed": int(ChangeStatus.ATTACHED),
+            "meter_added": int(ChangeStatus.DEFERRED),
+        }
+
+    async def test_excluding_the_exit_excludes_its_comeback(self, client, db_session):
+        world = await _world(db_session)
+        headers = await _headers(db_session, world)
+        dossier_id = await self._pair(world)
+        exit_id = (await self._by_kind(client, headers, dossier_id))["meter_removed"]["id"]
+        await _file(world, "operation.meter_removed", EAN[1])  # keeps the draft open
+
+        response = await client.post(
+            f"/admin/dossiers/{dossier_id}/changes/{exit_id}/exclude",
+            json={"reason": "a correction, not a removal"},
+            headers=headers,
+        )
+
+        assert response.status_code == 200, response.text
+        changes = (await _get(client, headers, dossier_id))["changes"]
+        assert [
+            (c["subject_ref"], c["kind"], c["status"], c["excluded_reason"]) for c in changes
+        ] == [
+            (EAN[0], "meter_removed", int(ChangeStatus.EXCLUDED), "a correction, not a removal"),
+            (EAN[0], "meter_added", int(ChangeStatus.EXCLUDED), "answers_excluded"),
+            (EAN[1], "meter_removed", int(ChangeStatus.ATTACHED), None),
+        ]
+
+    async def test_a_deferred_pair_moves_on_together(self, client, db_session):
+        world = await _world(db_session)
+        headers = await _headers(db_session, world)
+        dossier_id = await _file(world, "operation.meter_removed", EAN[0], effective=self.OUT_ON)
+        await _file(world, "operation.meter_removed", EAN[1])
+        exit_id = next(
+            c["id"]
+            for c in (await _get(client, headers, dossier_id))["changes"]
+            if c["subject_ref"] == EAN[0]
+        )
+        deferred = await client.post(
+            f"/admin/dossiers/{dossier_id}/changes/{exit_id}/defer", headers=headers
+        )
+        assert deferred.status_code == 200, deferred.text
+        # The comeback arrives while its exit is deferred: it waits with it.
+        await _file(world, "operation.meter_added", EAN[0], effective=self.BACK_ON)
+
+        cancelled = await client.post(
+            f"/admin/dossiers/{dossier_id}/transition",
+            json={"to_step": "cancelled", "reason": "nothing to notify now"},
+            headers=headers,
+        )
+
+        assert cancelled.status_code == 200, cancelled.text
+        todo = (await client.get("/admin/inbox", headers=headers)).json()["data"]["groups"]["todo"]
+        (next_draft,) = todo
+        assert [
+            (c["subject_ref"], c["kind"], c["status"])
+            for c in (await _get(client, headers, next_draft["id"]))["changes"]
+        ] == [
+            (EAN[0], "meter_removed", int(ChangeStatus.ATTACHED)),
+            (EAN[0], "meter_added", int(ChangeStatus.ATTACHED)),
+        ]
+
+    async def test_cancelling_the_draft_excludes_a_comeback_deferred_alone(
+        self, client, db_session
+    ):
+        world = await _world(db_session)
+        headers = await _headers(db_session, world)
+        dossier_id = await self._pair(world)
+        back_id = (await self._by_kind(client, headers, dossier_id))["meter_added"]["id"]
+        await client.post(f"/admin/dossiers/{dossier_id}/changes/{back_id}/defer", headers=headers)
+
+        cancelled = await client.post(
+            f"/admin/dossiers/{dossier_id}/transition",
+            json={"to_step": "cancelled", "reason": "nothing to notify now"},
+            headers=headers,
+        )
+
+        assert cancelled.status_code == 200, cancelled.text
+        by_kind = await self._by_kind(client, headers, dossier_id)
+        assert {k: (c["status"], c["excluded_reason"]) for k, c in by_kind.items()} == {
+            "meter_removed": (int(ChangeStatus.EXCLUDED), "procedure_cancelled"),
+            "meter_added": (int(ChangeStatus.EXCLUDED), "answers_excluded"),
+        }
+        todo = (await client.get("/admin/inbox", headers=headers)).json()["data"]["groups"]["todo"]
+        assert todo == []
+
+    async def test_cancelling_the_draft_excludes_an_exit_deferred_alone(self, client, db_session):
+        world = await _world(db_session)
+        headers = await _headers(db_session, world)
+        dossier_id = await _file(world, "operation.meter_added", EAN[0], effective=self.OUT_ON)
+        again = await _file(world, "operation.meter_removed", EAN[0], effective=self.BACK_ON)
+        assert again == dossier_id
+        exit_id = (await self._by_kind(client, headers, dossier_id))["meter_removed"]["id"]
+        await client.post(f"/admin/dossiers/{dossier_id}/changes/{exit_id}/defer", headers=headers)
+
+        await client.post(
+            f"/admin/dossiers/{dossier_id}/transition",
+            json={"to_step": "cancelled", "reason": "nothing to notify now"},
+            headers=headers,
+        )
+
+        by_kind = await self._by_kind(client, headers, dossier_id)
+        assert by_kind["meter_removed"]["status"] == int(ChangeStatus.EXCLUDED)
+        todo = (await client.get("/admin/inbox", headers=headers)).json()["data"]["groups"]["todo"]
+        assert todo == []
+
+    async def test_excluding_the_exit_excludes_its_comeback_deferred_alone(
+        self, client, db_session
+    ):
+        world = await _world(db_session)
+        headers = await _headers(db_session, world)
+        dossier_id = await self._pair(world)
+        await _file(world, "operation.meter_removed", EAN[1])  # keeps the draft open
+        by_kind = await self._by_kind(client, headers, dossier_id)
+        await client.post(
+            f"/admin/dossiers/{dossier_id}/changes/{by_kind['meter_added']['id']}/defer",
+            headers=headers,
+        )
+        exit_id = next(
+            c["id"]
+            for c in (await _get(client, headers, dossier_id))["changes"]
+            if c["subject_ref"] == EAN[0] and c["kind"] == "meter_removed"
+        )
+
+        await client.post(
+            f"/admin/dossiers/{dossier_id}/changes/{exit_id}/exclude",
+            json={"reason": "a correction"},
+            headers=headers,
+        )
+
+        assert [
+            (c["kind"], c["status"])
+            for c in (await _get(client, headers, dossier_id))["changes"]
+            if c["subject_ref"] == EAN[0]
+        ] == [
+            ("meter_removed", int(ChangeStatus.EXCLUDED)),
+            ("meter_added", int(ChangeStatus.EXCLUDED)),
+        ]
+
+    async def test_excluding_takes_along_the_next_move_only(self, client, db_session):
+        """Out, in, out: excluding the first exit takes its comeback along; the
+        second exit answers the comeback and stays (the meter leaves then)."""
+        world = await _world(db_session)
+        headers = await _headers(db_session, world)
+        dossier_id = await self._pair(world)
+        await _file(world, "operation.meter_removed", EAN[0], effective=datetime.date(2027, 5, 3))
+        first_exit = (await _get(client, headers, dossier_id))["changes"][0]["id"]
+
+        await client.post(
+            f"/admin/dossiers/{dossier_id}/changes/{first_exit}/exclude",
+            json={"reason": "a correction"},
+            headers=headers,
+        )
+
+        assert [
+            (c["kind"], c["effective_date"], c["status"])
+            for c in (await _get(client, headers, dossier_id))["changes"]
+        ] == [
+            ("meter_removed", self.OUT_ON.isoformat(), int(ChangeStatus.EXCLUDED)),
+            ("meter_added", self.BACK_ON.isoformat(), int(ChangeStatus.EXCLUDED)),
+            ("meter_removed", "2027-05-03", int(ChangeStatus.ATTACHED)),
+        ]
+
+
+class TestTheTwoHalvesOfACorrectedStep:
+    """An exit already sent, moved in the CRM: the draft takes it back and
+    announces its new day. Neither is ever notified without the other."""
+
+    OUT_ON = datetime.date(2027, 1, 15)
+    MOVED_TO = datetime.date(2027, 2, 15)
+
+    async def _corrective(self, client, headers, world) -> tuple[int, dict[str, int]]:
+        sent = await _file(world, "operation.meter_removed", EAN[0], effective=self.OUT_ON)
+        await _ready(client, headers, sent)
+        await _send(client, headers, sent)
+        for event_type, day, reason in (
+            ("operation.meter_added", self.OUT_ON, "configuration_deleted"),
+            ("operation.meter_removed", self.MOVED_TO, "configuration"),
+        ):
+            draft = await _file(
+                world, event_type, EAN[0], effective=day, reason=reason, correction="c"
+            )
+        held = (await _get(client, headers, draft))["changes"]
+        return draft, {c["kind"]: c["id"] for c in held}
+
+    @pytest.mark.parametrize("named", ["meter_added", "meter_removed"])
+    async def test_deferred_together(self, client, db_session, admin_storage, named):
+        world = await _world(db_session)
+        headers = await _headers(db_session, world)
+        draft, ids = await self._corrective(client, headers, world)
+
+        response = await client.post(
+            f"/admin/dossiers/{draft}/changes/{ids[named]}/defer", headers=headers
+        )
+
+        assert response.status_code == 200, response.text
+        held = (await _get(client, headers, draft))["changes"]
+        assert {c["kind"]: c["status"] for c in held} == dict.fromkeys(
+            ids, int(ChangeStatus.DEFERRED)
+        )
+
+    @pytest.mark.parametrize("named", ["meter_added", "meter_removed"])
+    async def test_excluded_together(self, client, db_session, admin_storage, named):
+        world = await _world(db_session)
+        headers = await _headers(db_session, world)
+        draft, ids = await self._corrective(client, headers, world)
+
+        response = await client.post(
+            f"/admin/dossiers/{draft}/changes/{ids[named]}/exclude",
+            json={"reason": "the first day was right"},
+            headers=headers,
+        )
+
+        assert response.status_code == 200, response.text
+        detail = await _get(client, headers, draft)
+        assert {c["kind"]: c["status"] for c in detail["changes"]} == dict.fromkeys(
+            ids, int(ChangeStatus.EXCLUDED)
+        )
+        assert detail["step"] == "cancelled"  # nothing left to notify
 
 
 class TestAfterSending:

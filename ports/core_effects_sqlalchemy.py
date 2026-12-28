@@ -1,15 +1,18 @@
 """``CoreEffectsPort`` over the CRM session, in raw SQL.
 
 - **Idempotent.** A new episode is upserted on its UNIQUE
-  ``(id_dossier_origin, subject_type, subject_ref)`` with absolute values; an
-  existing one is updated by id. Writing the same thing twice changes nothing.
+  ``(id_dossier_origin, subject_type, subject_ref, episode_no)`` with absolute
+  values; an existing one is updated by id. Writing the same thing twice changes nothing.
 - **The constraint is the core's.** "One EAN pending, authorised or active in a
-  single operation per date" is the EXCLUDE constraint on the table. The
-  writes that leave those statuses go first (a meter moving between two
-  operations leaves the first before it is pending in the second); every other
-  write is then checked against it, so the refusal names all the EANs at once
-  (the database would name the first); a race that still trips it is caught
-  and reported the same way. The caller rolls back on a refusal.
+  single operation per date" is the EXCLUDE constraint on the table, checked
+  row by row. The writes that leave those statuses go first (a meter moving
+  between two operations leaves the first before it is pending in the
+  second); every other write goes as soon as the table as it then stands
+  takes it (a pending row, with no dates, turning authorised from its day
+  before the meter's other row is authorised up to the day before), and what
+  no order lets through is refused, every EAN named at once (the database
+  would name the first); a race that still trips it is caught and reported
+  the same way. The caller rolls back on a refusal.
 - **Audited, not swallowed.** ``AuditLogService.log`` swallows its failures by
   design, which is wrong for an effect: the audit row is written here, in the
   same transaction, and a failure fails the effect.
@@ -44,17 +47,18 @@ _CONFLICT_SQL = text(
     "  AND daterange(r.valid_from, r.valid_to, '[]') "
     "      && daterange(CAST(:valid_from AS DATE), CAST(:valid_to AS DATE), '[]') "
     "  AND NOT (r.id_dossier_origin = :origin AND r.subject_type = :subject_type "
-    "           AND r.subject_ref = :ref) "
+    "           AND r.subject_ref = :ref AND r.episode_no = :episode_no) "
     "  AND (CAST(:episode_id AS BIGINT) IS NULL OR r.id <> :episode_id) "
     "LIMIT 1"
 )
 
 _UPSERT_SQL = text(
     "INSERT INTO regulatory_link_status (id_community, id_sharing_operation, subject_type, "
-    " subject_ref, id_dossier_origin, regulatory_status, valid_from, valid_to, regulatory_ref) "
-    "VALUES (:id_community, :id_sharing_operation, :subject_type, :ref, :origin, :status, "
-    " :valid_from, :valid_to, :regulatory_ref) "
-    "ON CONFLICT (id_dossier_origin, subject_type, subject_ref) DO UPDATE SET "
+    " subject_ref, id_dossier_origin, episode_no, regulatory_status, valid_from, valid_to, "
+    " regulatory_ref) "
+    "VALUES (:id_community, :id_sharing_operation, :subject_type, :ref, :origin, :episode_no, "
+    " :status, :valid_from, :valid_to, :regulatory_ref) "
+    "ON CONFLICT (id_dossier_origin, subject_type, subject_ref, episode_no) DO UPDATE SET "
     " regulatory_status = EXCLUDED.regulatory_status, valid_from = EXCLUDED.valid_from, "
     " valid_to = EXCLUDED.valid_to, regulatory_ref = EXCLUDED.regulatory_ref"
 )
@@ -68,7 +72,7 @@ _UPDATE_SQL = text(
 _SET_REF_SQL = text(
     "UPDATE regulatory_link_status SET regulatory_ref = :ref "
     "WHERE id_community = :id_community AND id_dossier_origin = :origin "
-    "  AND subject_type = :subject_type AND subject_ref = :subject_ref "
+    "  AND subject_type = :subject_type AND subject_ref = :subject_ref AND episode_no = 1 "
     "  AND regulatory_ref IS DISTINCT FROM :ref"
 )
 
@@ -88,38 +92,58 @@ def _values(id_community: int, write: EpisodeWrite) -> dict[str, Any]:
         "valid_to": write.valid_to,
         "regulatory_ref": write.regulatory_ref,
         "episode_id": write.episode_id,
+        "episode_no": write.episode_no,
     }
+
+
+def _is_guarded(write: EpisodeWrite) -> bool:
+    """Is the row this writes one the EXCLUDE looks at?"""
+    return write.subject_type == _METER and int(write.regulatory_status) in _TRACKED
 
 
 class SqlCoreEffects:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def _conflicts(self, id_community: int, writes: Sequence[EpisodeWrite]) -> list[str]:
-        found = []
-        for write in writes:
-            if write.subject_type != _METER or int(write.regulatory_status) not in _TRACKED:
-                continue
-            hit = await self._session.scalar(_CONFLICT_SQL, _values(id_community, write))
-            if hit is not None:
-                found.append(write.subject_ref)
-        return found
+    async def _write_in_order(
+        self, id_community: int, writes: Sequence[EpisodeWrite]
+    ) -> list[EpisodeWrite]:
+        """One meter's tracked rows, each as soon as the table as it then
+        stands takes it. Returns those no order lets through. A meter has a
+        handful of rows, so the statements stay linear in the rows written."""
+        waiting = list(writes)
+        while waiting:
+            refused = []
+            for write in waiting:
+                hit = await self._session.scalar(_CONFLICT_SQL, _values(id_community, write))
+                if hit is not None:
+                    refused.append(write)
+                else:
+                    await self._write(id_community, [write])
+            if len(refused) == len(waiting):
+                break
+            waiting = refused
+        return waiting
 
     async def apply(
         self, id_community: int, writes: Sequence[EpisodeWrite], *, audit_payload: dict
     ) -> int:
         if not writes:
             return 0
-        guarded = [
-            w for w in writes if w.subject_type == _METER and int(w.regulatory_status) in _TRACKED
-        ]
-        freed = [w for w in writes if w not in guarded]
+        guarded = [w for w in writes if _is_guarded(w)]
+        freed = [w for w in writes if not _is_guarded(w)]
         try:
             await self._write(id_community, freed)
-            conflicts = await self._conflicts(id_community, guarded)
+            by_meter: dict[str, list[EpisodeWrite]] = {}
+            for write in guarded:
+                by_meter.setdefault(write.subject_ref, []).append(write)
+            conflicts = [
+                ref
+                for ref, rows in by_meter.items()
+                if await self._write_in_order(id_community, rows)
+            ]
             if conflicts:
                 raise EffectConflictError(conflicts)
-            await self._write(id_community, guarded)
         except IntegrityError as exc:
             if _EXCLUDE_CONSTRAINT not in str(exc.orig):
                 raise
@@ -167,6 +191,7 @@ class SqlCoreEffects:
                         {
                             "subject_type": w.subject_type,
                             "subject_ref": w.subject_ref,
+                            "episode_no": w.episode_no,
                             "id_sharing_operation": w.id_sharing_operation,
                             "regulatory_status": int(w.regulatory_status),
                             "valid_from": w.valid_from.isoformat() if w.valid_from else None,

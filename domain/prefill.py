@@ -24,6 +24,7 @@ from __future__ import annotations
 import copy
 import datetime
 import re
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
@@ -39,6 +40,8 @@ from ports.crm_core import (
     AllocationKey,
     CommunityContext,
     Installation,
+    KeyIteration,
+    KeyShare,
     Participant,
     PostalAddress,
     PrefillWarning,
@@ -425,13 +428,14 @@ def build_snapshot(
         snapshot["key_name"] = key.name if key is not None else None
         snapshot["key_description"] = (key.description or None) if key is not None else None
         snapshot["key_since"] = _french_date(key.since) if key is not None else None
+        iterations = key.iterations if key is not None else ()
         snapshot["iterations"] = [
-            {"iteration": it.number, "part": _percent(it.share)}
-            for it in (key.iterations if key is not None else ())
+            {"iteration": it.number, "part": _percent(share)}
+            for it, share in zip(iterations, _injection_shares(iterations), strict=True)
         ]
         snapshot["key_shares"] = [
-            {"iteration": it.number, "consommateur": share.name, "part": _percent(share.share)}
-            for it in (key.iterations if key is not None else ())
+            {"iteration": it.number, "consommateur": share.name, "part": _consumer_part(share)}
+            for it in iterations
             for share in it.consumers
         ]
     elif doc_type in (
@@ -502,6 +506,46 @@ def _percent(share: float) -> float:
     return round(share * 100, 2)
 
 
+def _consumer_part(share: KeyShare) -> float | str:
+    """What the key description prints for a consumer: its fixed percentage, or
+    the regulator's word for a share that follows its consumption."""
+    return labels.PRORATA_KEY_LABEL if share.is_prorata else _percent(share.share)
+
+
+#: The rounding the CRM allows on a key's total (`tolerance.total` in
+#: `reference/key-rules.json`, and crm-backend's default): it stores fractions as
+#: floats, and thirds with a few decimals never add up to exactly 1.
+_KEY_TOTAL_TOLERANCE = 0.001
+
+
+def _injection_shares(iterations: Sequence[KeyIteration]) -> list[float]:
+    """The share of the injection still available that each iteration hands out.
+
+    The CRM stores a fraction of the WHOLE injection, so a key that hands out all
+    it can at every iteration is stored 1 / 0 / 0. Filed as is, its iterations 2
+    and 3 would read « 0 % », as if they shared nothing. The app shows 100 % three
+    times, and the document says what the screen says.
+
+    Mirrors ``injectionShares`` in crm-backend (`keys/conformity/shares.ts`), its
+    oddities on a key that hands out more than there is included. ``iterations``
+    come in the order they are run.
+    """
+    released = 0.0
+    shares: list[float] = []
+    for it in iterations:
+        available = 1 - released
+        released += it.share
+        if it.share >= 0 and abs(released - 1) <= _KEY_TOTAL_TOLERANCE:
+            shares.append(1.0)
+        elif available > _KEY_TOTAL_TOLERANCE:
+            shares.append(it.share / available)
+        elif it.share == 0:
+            shares.append(1.0)  # nothing left: handing out nothing is all of it
+        else:
+            shares.append(1 + it.share if it.share > 0 else it.share)
+    return shares
+
+
 def merge_overrides(
     snapshot: Mapping[str, Any], overrides: Mapping[str, Any] | None
 ) -> dict[str, Any]:
@@ -531,11 +575,11 @@ def carry_over(
     does not know) is not lost:
 
     * a scalar the reviewer set wins over the fresh one; the others are fresh;
-    * a row is matched on ``(_id_member, ean)``, column by column: a cell the
-      reviewer edited keeps its edit, the rest is fresh. A row the CRM added
-      since comes in as is, one it dropped goes. A row the reviewer removed
-      stays removed, and one they added (a storage unit the CRM does not model)
-      stays, after the CRM's rows.
+    * a row is matched on ``(_id_member, ean)``, or in the key description on its
+      iteration and consumer, column by column: a cell the reviewer edited keeps
+      its edit, the rest is fresh. A row the CRM added since comes in as is, one
+      it dropped goes. A row the reviewer removed stays removed, and one they
+      added (a storage unit the CRM does not model) stays, after the CRM's rows.
 
     The comb-box keys of annex 8 are recomputed from the EANs when the payload
     is frozen (``project_comb_fields``), so carrying them is harmless.
@@ -559,21 +603,39 @@ def carry_over(
     return result
 
 
-def _row_identity(row: Any) -> tuple[Any, Any] | None:
-    if not isinstance(row, Mapping):
-        return None
-    identity = (row.get(ROW_MEMBER_ID), row.get("ean"))
-    return identity if identity != (None, None) else None
+def _row_identities(rows: Sequence[Any]) -> list[tuple[Any, ...] | None]:
+    """What each row is about, or None when it does not say: a member's meter, or
+    in the key description an iteration, or a consumer of one (numbered, since
+    nothing stops the CRM from naming two alike)."""
+    identities: list[tuple[Any, ...] | None] = []
+    alike: Counter[tuple[Any, ...]] = Counter()
+    for row in rows:
+        identity: tuple[Any, ...] | None = None
+        if isinstance(row, Mapping):
+            if (row.get(ROW_MEMBER_ID), row.get("ean")) != (None, None):
+                identity = (row.get(ROW_MEMBER_ID), row.get("ean"))
+            elif row.get("iteration") is not None:
+                named = (str(row["iteration"]), row.get("consommateur"))
+                identity = (*named, alike[named])
+                alike[named] += 1
+        identities.append(identity)
+    return identities
+
+
+def _by_identity(rows: Sequence[Any]) -> dict[tuple[Any, ...], Any]:
+    return {
+        identity: row
+        for identity, row in zip(_row_identities(rows), rows, strict=True)
+        if identity is not None
+    }
 
 
 def _carry_rows(
     fresh: list[Any], previous: list[Any], prefilled: list[Any]
 ) -> list[dict[str, Any]]:
-    before = {k: row for row in prefilled if (k := _row_identity(row)) is not None}
-    after = {k: row for row in previous if (k := _row_identity(row)) is not None}
+    before, after = _by_identity(prefilled), _by_identity(previous)
     carried: list[dict[str, Any]] = []
-    for row in fresh:
-        identity = _row_identity(row)
+    for identity, row in zip(_row_identities(fresh), fresh, strict=True):
         if identity is None or identity not in after:
             if identity is None or identity not in before:
                 carried.append(copy.deepcopy(row))  # new in the CRM since
@@ -589,13 +651,16 @@ def _carry_rows(
                 },
             }
         )
-    in_fresh = {k for row in fresh if (k := _row_identity(row)) is not None}
-    # A CRM row with neither member nor EAN cannot be matched: it came back in
+    in_fresh = _by_identity(fresh)
+    # A CRM row that says none of this cannot be matched: it came back in
     # the fresh pre-fill already, so only an unidentified row the pre-fill did
     # not have is the reviewer's.
-    unmatched_prefill = [row for row in prefilled if _row_identity(row) is None]
-    for row in previous:
-        identity = _row_identity(row)
+    unmatched_prefill = [
+        row
+        for identity, row in zip(_row_identities(prefilled), prefilled, strict=True)
+        if identity is None
+    ]
+    for identity, row in zip(_row_identities(previous), previous, strict=True):
         if identity is None:
             if row not in unmatched_prefill:
                 carried.append(copy.deepcopy(row))
@@ -815,11 +880,6 @@ def participant_warnings(
     return tuple(warnings)
 
 
-#: How far the iterations' total may drift from 100 % before it is reported: the
-#: CRM stores fractions as floats, and 0.7 + 0.2 + 0.1 is not exactly 1.
-_KEY_TOTAL_TOLERANCE = 1e-6
-
-
 def key_warnings(
     doc_type: str, key: AllocationKey | None, *, id_sharing_operation: int | None
 ) -> tuple[PrefillWarning, ...]:
@@ -831,6 +891,10 @@ def key_warnings(
     add up to 100 %, still describe something the reviewer may want filed, so
     they only warn. A DSO convention names the key in one slot the parties can
     fill by hand: a missing key only warns there.
+
+    The total is of what the CRM stores, parts of the whole injection, which add
+    up (the shares the document prints do not). A pro rata iteration counts for
+    its part like any other: the -1 is its consumers', never its own.
     """
     if doc_type not in DOC_TYPES_WITH_KEY:
         return ()
