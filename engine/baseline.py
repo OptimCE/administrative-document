@@ -34,7 +34,10 @@ current meters and approved keys, and opens the plugin's baseline procedure
   what it has when the proposal is read, has it out (``as_proposed``).
 
 A meter the photo lists is a step of that meter from then on, which the answer
-settles (``engine.photo``): the core's events do not wait for it.
+settles (``engine.photo``): the core's events do not wait for it. Said in force,
+it is older than all the annexe filed of the meter; but a meter that is back,
+which the GRD had been told was out, is in force from the day it came back
+(``_mark_the_back``, ``_back_in_force``).
 
 Confirmation spans two databases, in the order of decision Q3: the core's
 episodes first (``episode_writes``, applied by ``ports.core_effects``), then
@@ -101,6 +104,9 @@ _COMMUNITY = int(ChangeSubjectType.COMMUNITY)
 _CRM_ACTIVE = 1  # meter_data.status; 3 and 4 are waiting
 #: On a baseline: its photo is one nobody answered, taken again.
 _TAKEN_AGAIN = "taken_again"
+#: On a step still asked about: when the photo found the meter there, the GRD had
+#: it out, by an exit it was told before. The step is its comeback.
+_IS_BACK = "is_back"
 
 _ADD_KINDS = ("meter_added", "installation_added", "key_changed")
 
@@ -624,6 +630,7 @@ async def ensure_baseline(
             local, crm, plugin, period, unseen, keys, now=now, region_of=region_of
         )
         period.baseline_json = {**(period.baseline_json or {}), retold.RETOLD: touched}
+    await _mark_the_back(local, period.id_community, dossier.id, on=today)
     await local.flush()
     return dict(period.baseline_json)
 
@@ -668,6 +675,36 @@ async def _tell_new_day(
         )
 
 
+async def _mark_the_back(
+    local: AsyncSession, id_community: int, dossier_id: int, *, on: datetime.date
+) -> None:
+    """``_IS_BACK`` on the photo's steps: what the GRD has when it is taken says
+    it, not what it is sent before the answer."""
+    told = await _told_about(local, id_community)
+    for step in (await found.asked_steps(local, dossier_id)).values():
+        subject = (step.id_sharing_operation, step.subject_ref)
+        if step.kind in REMOVAL_KINDS or subject not in told:
+            continue
+        payload = {k: v for k, v in (step.payload_json or {}).items() if k != _IS_BACK}
+        if _told_out(await steps_of(local, id_community, *subject), on=on):
+            payload[_IS_BACK] = True
+        step.payload_json = payload
+
+
+async def _told_about(local: AsyncSession, id_community: int) -> set[tuple[int | None, str]]:
+    """The meters, as (operation, EAN), the GRD may have been told something of."""
+    rows = await local.execute(
+        select(ChangeModel.id_sharing_operation, ChangeModel.subject_ref)
+        .where(
+            ChangeModel.id_community == id_community,
+            ChangeModel.subject_type == _METER,
+            ChangeModel.status.in_((int(ChangeStatus.ATTACHED), int(ChangeStatus.APPLIED))),
+        )
+        .distinct()
+    )
+    return set(rows.tuples())
+
+
 async def as_proposed(
     local: AsyncSession, period: ModuleActivationModel, *, now: datetime.datetime
 ) -> dict[str, Any]:
@@ -677,20 +714,11 @@ async def as_proposed(
     baseline = dict(period.baseline_json or {})
     if _TAKEN_AGAIN not in baseline or period.baseline_confirmed_at is not None:
         return baseline
-    rows = await local.execute(
-        select(ChangeModel.id_sharing_operation, ChangeModel.subject_ref)
-        .where(
-            ChangeModel.id_community == period.id_community,
-            ChangeModel.subject_type == _METER,
-            ChangeModel.status.in_((int(ChangeStatus.ATTACHED), int(ChangeStatus.APPLIED))),
-        )
-        .distinct()
-    )
-    filed = set(rows.tuples())
+    told = await _told_about(local, period.id_community)
     items = []
     for item in baseline["items"]:
         subject = (item["id_sharing_operation"], item["subject_ref"])
-        if found.is_meter(item) and subject in filed:
+        if found.is_meter(item) and subject in told:
             steps = await steps_of(local, period.id_community, *subject)
             if _told_out(steps, on=brussels_today(now)):
                 item = {**item, "default": str(Choice.NOT_NOTIFIED)}
@@ -971,15 +999,17 @@ async def as_corrected(
 ) -> list[Decision]:
     """The decisions, a meter said active since the day the CRM put right after
     the photo (``engine.known_entry``): the day the photo showed, given back or
-    left out, is as old as the photo."""
+    left out, is as old as the photo. One that is back (``_IS_BACK``), said
+    active with no day: since the one the photo found it on."""
     steps = await found.asked_steps(local, int(baseline["id_dossier"]))
     answered = []
     for decision in decisions:
         step = steps.get(decision.item["key"])
-        day = (step.payload_json or {}).get(found.KNOWN_DAY) if step is not None else None
+        payload = (step.payload_json or {}) if step is not None else {}
+        day = payload.get(found.KNOWN_DAY) or (payload.get(_IS_BACK) and payload.get(PHOTO_DAY))
         given = _iso(decision.effective_date)
         if (
-            day is not None
+            day
             and decision.choice == Choice.ACTIVE
             and given in (None, decision.item.get(PHOTO_DAY), decision.item.get("start_date"))
         ):
@@ -1029,13 +1059,14 @@ async def record_confirmation(
         change = _detected(decision, period.id)
         step = steps.get(decision.item["key"])
         if step is not None:
-            step.payload_json = {
-                **(step.payload_json or {}),
-                "effective_date": change.payload["effective_date"],
-            }
-        if step is not None and decision.choice in (Choice.ACTIVE, Choice.ENDED):
-            step.status = int(ChangeStatus.APPLIED)
-            continue
+            payload = dict(step.payload_json or {})
+            is_back = payload.pop(_IS_BACK, False)
+            step.payload_json = payload | {"effective_date": change.payload["effective_date"]}
+            if decision.choice in (Choice.ACTIVE, Choice.ENDED):
+                step.status = int(ChangeStatus.APPLIED)
+                if is_back and decision.effective_date is not None:
+                    _back_in_force(step, decision.effective_date, today)
+                continue
         if step is not None and decision.choice == Choice.NOT_NOTIFIED:
             await found.file(local, plugin, step, day=today, region_of=region_of, context=context)
             continue
@@ -1139,6 +1170,19 @@ async def record_confirmation(
     }
     await local.flush()
     return to_sync
+
+
+def _back_in_force(step: ChangeModel, since: datetime.date, today: datetime.date) -> None:
+    """The GRD has the meter that is back (``_IS_BACK``) ``since``. What the
+    baseline records of its photo is older than any event (``photo.recorded``);
+    this follows the exit before it, in force on a day of its own, as an entry
+    any procedure put in force: of the photo's record, it loses the marker."""
+    payload = dict(step.payload_json or {})
+    payload["answered"] = payload.pop("baseline")
+    payload["effect_day"] = since.isoformat()
+    if since > today:
+        payload["late_effect"] = since.isoformat()
+    step.payload_json = payload
 
 
 def _entry(catalogue: Catalogue, code: str, day: datetime.date) -> CatalogueEntry:

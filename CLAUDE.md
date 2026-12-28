@@ -57,11 +57,11 @@ bundles through `document-generation`. Read `README.md` for the domain.
   An addition is never "already reflected" while the last
   change that still counts about the meter (cancelled, excluded and refused
   ones carry nothing, nor does the baseline's APPLIED record of a meter, which
-  describes the photo) is its removal, in a draft, deferred on one, sent or in
-  force (`routing._leaving`: after `asked()`, before the baseline photo, the
-  procedures and the core). A meter's change whose inverse is the last live
-  change about the meter, in an open draft, goes to THAT draft whatever its
-  procedure (`filing._paired`): a comeback never lands in the operation's
+  describes the photo: `photo.recorded`) is its removal, in a draft, deferred
+  on one, sent or in force (`routing._leaving`: after `asked()`, before the
+  baseline photo, the procedures and the core). A meter's change whose inverse
+  is the last live change about the meter, in an open draft, goes to THAT draft
+  whatever its procedure (`filing._paired`): a comeback never lands in the operation's
   authorisation request while its exit waits in a modification. A change
   cancels its inverse in an open draft, deferred or not, only when it takes back the same move (`filing._undoes`:
   the same `effective_date`; on another date only a deleted meter,
@@ -207,7 +207,12 @@ bundles through `document-generation`. Read `README.md` for the domain.
   went in force since the photo is written ENDED on its last day, one whose
   removal is sent (or in force ahead of its day) LEAVING
   (`baseline.left_since_photo`): never active, never beside a pending
-  comeback. An "already sent" procedure is
+  comeback. A meter the photo found while the GRD had been told it was out is
+  marked (`_mark_the_back`); said active, its step stops being the photo's
+  record, older than any event: `_back_in_force` gives it an `effect_day` and
+  renames its `baseline` marker `answered`, so that it reads as an ordinary
+  entry in force after that exit. Ask `photo.recorded`, never
+  `id_dossier in photos` alone. An "already sent" procedure is
   BORN at its sent step (`open_procedure(step=...)`): passing through draft would
   collide with the family's open draft. Once answered, the drafts of the meters
   something else was filed about are tidied and their badges synced at once. A

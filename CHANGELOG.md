@@ -180,11 +180,9 @@ and this project adheres to
   when that question is asked again. « In force » was: confirmed unread, it dropped the
   comeback still waiting, and the operator kept the meter out. It goes by what the operator
   has when the page opens, or when a line is confirmed with no answer of its own: an exit sent
-  since, or lapsed since, changes it. The answers and what each does are the same. An operator
-  that has the meter back already: answer « in progress », with the day it was sent, and
-  record its answer. Known limit, to be fixed apart: « in force » is not that answer there.
-  The exit sent before is read after it: the meter reads leaving, then ended, and nothing is
-  filed.
+  since, or lapsed since, changes it. An operator that has the meter back already: answer « in
+  force ». The meter is then active from the day given, or else from the day the CRM has it
+  back, after the exit the operator was told of before, and nothing is filed.
 - **The module turned on again no longer asks about a meter whose exit is still to come**: said
   not notified, which was the default, a second entry was filed for it.
 - **What the CRM changed while the module was off, of a step the annexe had planned, is told

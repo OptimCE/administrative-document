@@ -26,7 +26,9 @@ from tests.conftest import create_sharing_operation
 from tests.engine.baseline_space import GONE, SINCE
 from tests.engine.test_baseline_asks import _asking_plugin
 from tests.engine.test_baseline_matrix import (
+    _all_in_force,
     _confirmed,
+    _core,
     _posted,
     _sent,
     _service,
@@ -108,6 +110,13 @@ async def _planned_out(world: World, *, day: D = LATER, sent: bool = False) -> N
         await _send(world, await dossier(world, out.dossiers[0]))
     await _sync(world, *out.dossiers)
     assert await _rows_of(world, EAN[1]) == [RegulatoryStatus.LEAVING]
+
+
+async def _off_and_on_again(world: World) -> None:
+    """After ``_off_and_on``."""
+    await set_subscription(world, active=False, at=NOW - HOUR / 2)
+    await route(world, _entry(world, LATER, ean=EAN[3], at=NOW - HOUR / 2))
+    await set_subscription(world, active=True, at=NOW - HOUR / 4)
 
 
 async def _left_on(world: World, day: D | None, ean: str) -> None:
@@ -642,11 +651,6 @@ class TestWhatWasFiledBeforeTheQuestion:
         await _off_and_on(world)
         assert await _photographed(world) == {EAN[0]: "added"}
 
-    async def _again(self, world: World) -> None:
-        await set_subscription(world, active=False, at=NOW - HOUR / 2)
-        await route(world, _entry(world, LATER, ean=EAN[3], at=NOW - HOUR / 2))
-        await set_subscription(world, active=True, at=NOW - HOUR / 4)
-
     @pytest.mark.parametrize("older", [False, True])
     async def test_gone_unseen_it_is_asked_about_no_more(self, db_session, older):
         world = await make_world(db_session)
@@ -656,7 +660,7 @@ class TestWhatWasFiledBeforeTheQuestion:
         await world.session.execute(
             text("DELETE FROM meter_data WHERE start_date = :d"), {"d": self.BACK}
         )
-        await self._again(world)
+        await _off_and_on_again(world)
 
         assert await _photographed(world) == {}
 
@@ -670,7 +674,7 @@ class TestWhatWasFiledBeforeTheQuestion:
             text("UPDATE meter_data SET start_date = :n WHERE start_date = :d"),
             {"n": now_on, "d": self.BACK},
         )
-        await self._again(world)
+        await _off_and_on_again(world)
 
         await _confirm(world, _choice(world, EAN[0], Choice.ACTIVE, effective_date=now_on))
 
@@ -1029,6 +1033,258 @@ class TestTheAnswerProposedOnceTheGrdKnowsMore:
         proposed = await baseline.as_proposed(cast(AsyncSession, None), period, now=NOW)
 
         assert proposed == period.baseline_json
+
+
+class TestInForceSaidOfAMeterThatIsBack:
+    """The GRD was told the exit of a meter; the CRM has it again once the
+    module is back on. « In force » says it of the comeback, from its own day:
+    that exit ended the stay before."""
+
+    EARLY = TODAY - 5 * DAY
+    BACK = (RegulatoryStatus.ACTIVE, EARLY, None)
+    #: Nobody ever said the first stay in force: so it reads with the other answers.
+    UNSAID = (RegulatoryStatus.WITHDRAWN, None, None)
+
+    #: What became of the exit before the module went off.
+    TOLD = pytest.mark.parametrize("told", ["sent", "in force", "in effect before"])
+
+    async def _out(self, world: World, told: str, *, answered: bool = False) -> DossierModel:
+        """In the photo, answered or not, then out from ``GONE``: that exit's
+        procedure, and what became of it."""
+        await add_meter(world, EAN[0])
+        await _photographed(world)
+        if answered:
+            await _confirm(world)
+        out = await dossier(world, (await route(world, _exit(world, GONE, at=BEFORE))).dossiers[0])
+        if told != "draft":
+            await _send(world, out)
+        await _sync(world, out.id)
+        if told.startswith("in"):
+            out = await self._takes_effect(
+                world, out, on=GONE + 3 * DAY if told == "in effect before" else None
+            )
+        await _left_on(world, GONE, EAN[0])
+        return out
+
+    async def _takes_effect(
+        self, world: World, out: DossierModel, *, on: D | None = None
+    ) -> DossierModel:
+        """``on``: another day than the one its signature gives."""
+        await _signed(world, out, day=GONE)
+        out = await dossier(world, out.id)
+        out.effective_date = on or out.effective_date
+        await world.session.flush()
+        await _in_force(world, out, on=on or TODAY)
+        return out
+
+    async def _back(self, world: World, told: str, *, answered: bool = False) -> DossierModel:
+        """The same, back while the module was off: it is asked about."""
+        out = await self._out(world, told, answered=answered)
+        await add_meter(world, EAN[0], start=self.EARLY)
+        await _off_and_on(world)
+        assert await _photographed(world) == {EAN[0]: "added" if answered else "present"}
+        return out
+
+    async def _said(self, world: World, choice: Choice = Choice.ACTIVE, **given: Any) -> None:
+        await _confirm(world, _choice(world, EAN[0], choice, **given))
+
+    async def _rows(self, world: World) -> list[tuple]:
+        return [tuple(row[1:]) for row in await _core(world)]
+
+    @TOLD
+    async def test_it_is_active_from_its_own_day(self, db_session, told):
+        world = await make_world(db_session)
+        out = await self._back(world, told)
+
+        await self._said(world)
+
+        assert await self._rows(world) == [self.UNSAID, self.BACK]
+        assert await _lines(world) == []
+        if told == "sent":
+            await self._takes_effect(world, out)
+            assert await self._rows(world) == [self.UNSAID, self.BACK]
+
+    @pytest.mark.parametrize(
+        ("told", "until"),
+        [
+            ("sent", EARLY - DAY),
+            ("in force", None),
+            ("in effect before", GONE + 2 * DAY),
+        ],
+    )
+    async def test_after_an_ordinary_cut_too(self, db_session, told, until):
+        """The starting state was answered: its first stay, in force, is over.
+        It keeps the last day it had, if it had one."""
+        world = await make_world(db_session)
+        out = await self._back(world, told, answered=True)
+        before = await self._rows(world)
+
+        await self._said(world)
+
+        first = (RegulatoryStatus.ENDED, None, until) if until else before[0]
+        assert await self._rows(world) == [first, self.BACK]
+        assert first[0] == RegulatoryStatus.ENDED
+        assert await _lines(world) == []
+        if told == "sent":
+            await self._takes_effect(world, out)
+            assert await self._rows(world) == [first, self.BACK]
+
+    @pytest.mark.parametrize("answered", [False, True])
+    async def test_from_the_day_the_manager_gives(self, db_session, answered):
+        world = await make_world(db_session)
+        await self._back(world, "sent", answered=answered)
+
+        await self._said(world, effective_date=TODAY - DAY)
+
+        assert (await self._rows(world))[1:] == [(RegulatoryStatus.ACTIVE, TODAY - DAY, None)]
+
+    @pytest.mark.parametrize("answered", [False, True])
+    async def test_its_own_exit_ends_it(self, db_session, answered):
+        world = await make_world(db_session)
+        await self._back(world, "in effect before", answered=answered)
+        await self._said(world)
+        first, _back = await self._rows(world)
+
+        await _told_core(world, _exit(world, AFTER, at=NOW - HOUR / 8))
+
+        assert await _lines(world) == [("meter_removed", AFTER.isoformat())]
+        assert await self._rows(world) == [first, (RegulatoryStatus.LEAVING, self.EARLY, None)]
+        await _all_in_force(world, {AFTER})
+        last = (RegulatoryStatus.ENDED, self.EARLY, AFTER - DAY)
+        assert await self._rows(world) == [first, last]
+
+    async def test_found_gone_then_back_the_same(self, db_session):
+        """Its exit was not announced either: a photo found it, and the answer
+        was « ended »."""
+        world = await make_world(db_session)
+        await add_meter(world, EAN[0])
+        await _photographed(world)
+        await _confirm(world)
+        await _left_on(world, GONE, EAN[0])
+        await _off_and_on(world)
+        assert await _photographed(world) == {EAN[0]: "removed"}
+        await self._said(world, Choice.ENDED, effective_date=GONE - DAY)
+        first = (RegulatoryStatus.ENDED, None, GONE - DAY)
+        assert await self._rows(world) == [first]
+
+        await add_meter(world, EAN[0], start=self.EARLY)
+        await _off_and_on_again(world)
+        assert await _photographed(world) == {EAN[0]: "added"}
+        await self._said(world)
+
+        assert await self._rows(world) == [first, self.BACK]
+
+    async def test_it_is_asked_about_no_more(self, db_session):
+        world = await make_world(db_session)
+        await self._back(world, "sent")
+        await self._said(world)
+
+        await _off_and_on_again(world)
+
+        assert await _photographed(world) == {}
+
+    @TOLD
+    @pytest.mark.parametrize("known", [False, True], ids=["added", "already authorised"])
+    async def test_announced_late_it_is_there_already(self, db_session, told, known):
+        """The core says the comeback once it is answered: nothing to file."""
+        world = await make_world(db_session)
+        await self._back(world, told)
+        await self._said(world)
+
+        again = _entry(world, self.EARLY, at=NOW - HOUR / 8)
+        if known:
+            again = dataclasses.replace(
+                again, payload={**again.payload, "already_authorised": True}
+            )
+        await _told_core(world, again)
+
+        assert await _lines(world) == []
+        assert await self._rows(world) == [self.UNSAID, self.BACK]
+
+    @pytest.mark.parametrize("answered", [False, True])
+    async def test_a_day_still_to_come_is_authorised_until_then(self, db_session, answered):
+        world = await make_world(db_session)
+        await self._back(world, "in force", answered=answered)
+
+        await self._said(world, effective_date=AFTER)
+
+        assert (await self._rows(world))[-1] == (RegulatoryStatus.AUTHORIZED, AFTER, None)
+        await _job(world, AFTER)
+        assert (await self._rows(world))[-1] == (RegulatoryStatus.ACTIVE, AFTER, None)
+
+    async def test_an_exit_sent_before_the_photo_is_taken_again(self, db_session):
+        """In a draft at the first photo of the comeback, sent before the next."""
+        world = await make_world(db_session)
+        out = await self._back(world, "draft")
+        await _send(world, out)
+        await _off_and_on_again(world)
+        assert await _photographed(world) == {EAN[0]: "present"}
+
+        await self._said(world)
+
+        assert (await self._rows(world))[-1] == self.BACK
+
+    async def test_nor_is_it_back_once_that_exit_lapsed(self, db_session):
+        """Lapsed before the photo is taken again: the GRD never had it out."""
+        world = await make_world(db_session)
+        out = await self._back(world, "sent")
+        await _lapse(world, out)
+        await _off_and_on_again(world)
+        assert await _photographed(world) == {EAN[0]: "present"}
+
+        await self._said(world)
+
+        assert (await self._rows(world))[-1] == (RegulatoryStatus.ACTIVE, None, None)
+
+    async def test_announced_late_after_an_exit_said_and_undone(self, db_session):
+        """The take-back of that exit is no entry: the comeback is the last."""
+        world = await make_world(db_session)
+        await self._back(world, "in force")
+        await self._said(world)
+        at = NOW - HOUR / 8
+        out = await dossier(world, (await route(world, _exit(world, AFTER, at=at))).dossiers[0])
+        await _send(world, out)
+        await _told_core(world, _entry(world, AFTER, reason=TAKEN_BACK, correction="undone", at=at))
+        told = await _lines(world)
+
+        await _told_core(world, _entry(world, self.EARLY, at=at))
+
+        assert await _lines(world) == told == [("meter_added", AFTER.isoformat())]
+
+    # -- what it leaves as it was ------------------------------------------------------
+
+    async def test_the_module_never_off_that_exit_ends_its_stay(self, db_session):
+        """The question is still about the stay the exit ends."""
+        world = await make_world(db_session)
+        out = await self._out(world, "sent")
+        await self._said(world)
+        assert await self._rows(world) == [(RegulatoryStatus.LEAVING, None, None)]
+
+        await self._takes_effect(world, out)
+
+        ((status, _first, last),) = await self._rows(world)
+        assert (status, last) == (RegulatoryStatus.ENDED, out.effective_date - DAY)
+
+    @pytest.mark.parametrize("answered", [False, True])
+    async def test_an_exit_sent_since_the_photo_is_still_to_come(self, db_session, answered):
+        """Known limit: a page opened before that sending says « in force » of a
+        meter the GRD is told is out. The badge says so."""
+        world = await make_world(db_session)
+        out = await self._back(world, "draft", answered=answered)
+        await _send(world, out)
+
+        await self._said(world)
+
+        assert (await self._rows(world))[-1][0] == RegulatoryStatus.LEAVING
+
+    async def test_not_notified_and_in_progress_are_as_they_were(self, db_session):
+        world = await make_world(db_session)
+        await self._back(world, "sent")
+
+        await self._said(world, Choice.IN_PROGRESS, sent_date=TODAY)
+
+        pending = (RegulatoryStatus.PENDING_GRD, None, None)
+        assert await self._rows(world) == [self.UNSAID, pending]
 
 
 class TestAMeterFoundGoneThatIsBack:

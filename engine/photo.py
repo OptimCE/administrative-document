@@ -96,6 +96,13 @@ async def asked_steps(local: AsyncSession, dossier_id: int) -> dict[str, ChangeM
     return {str((c.payload_json or {})["baseline"]["item"]): c for c in rows}
 
 
+def recorded(change: ChangeModel, photos: Collection[int]) -> bool:
+    """Is ``change`` what the baseline (``photos``: its procedures) says of its
+    photo, older than any event? Not so a meter that is back, said in force: it
+    has a day of its own (``engine.baseline``)."""
+    return change.id_dossier in photos and "baseline" in (change.payload_json or {})
+
+
 async def written(local: AsyncSession, baseline: Mapping[str, Any]) -> bool:
     """Has each meter of this photo, unanswered, its step? An older version
     wrote none (nor does this one leave any when it is put back to that one)."""

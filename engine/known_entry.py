@@ -43,7 +43,7 @@ from engine.contracts import RegulatorPlugin
 from engine.events import INVERSE, CoreEvent, DetectedChange
 from engine.filing import RegionOf
 from engine.lifecycle import LifecycleError, context_for, open_procedure, path_to
-from engine.photo import KNOWN_DAY
+from engine.photo import KNOWN_DAY, recorded
 from engine.steps import LIVE_STATUSES, OPEN, PHOTO_DAY, correction_of, own_day
 from shared.const import (
     ChangeStatus,
@@ -85,7 +85,7 @@ async def record(
 ) -> Recorded | None:
     """``photos``: the community's baseline procedures. Flushes, never commits."""
     moves = await _moves(local, event.id_community, change)
-    since_photo = [m for m in moves if m.id_dossier not in photos or m.status not in _RECORDED]
+    since_photo = [m for m in moves if not recorded(m, photos) or m.status not in _RECORDED]
     day = _day(change.payload.get("effective_date")) or event.day
     if correction_of(change.payload) is not None:
         entry = _corrected(moves, _day(change.payload.get("previous_effective_date")))

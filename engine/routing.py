@@ -58,6 +58,7 @@ from engine.filing import (
     step_announced_again,
 )
 from engine.known_entry import is_known_entry, record
+from engine.photo import recorded
 from engine.reconcile import TAKEN_BACK, just_told
 from engine.steps import (
     ANNOUNCED_FOR,
@@ -899,6 +900,7 @@ async def _leaving(local: AsyncSession, event: CoreEvent, change: DetectedChange
                     and_(
                         ChangeModel.status == int(ChangeStatus.APPLIED),
                         ChangeModel.id_dossier.in_(photos),
+                        ChangeModel.payload_json.op("?")("baseline"),  # ``photo.recorded``
                     )
                 ),
             )
@@ -912,7 +914,7 @@ async def _leaving(local: AsyncSession, event: CoreEvent, change: DetectedChange
         if last[3] is None:
             return False
         steps = [s for s in await _steps(local, event, change) if s.carried]
-        own = moves([s for s in steps if s.change.id_dossier not in photos])
+        own = moves([s for s in steps if not recorded(s.change, photos)])
         return bool(own) and not own[-1].enters
     status, holder = last[1], last[2]
     return (
