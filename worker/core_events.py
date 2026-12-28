@@ -18,7 +18,20 @@ with their own sessions. Ack matrix, decided by ``subscribe``:
 Once filed (committed), the procedures it touched have their badges brought
 in line in the core (``engine.effects.sync``): a consequence of the filing,
 never a reason to redeliver it, so a failure there is kept on the procedures
-for the daily reconciliation instead.
+for the daily reconciliation instead. A worker that dies between the two leaves
+the event unacknowledged, and what it had to tell on its row
+(``processed_event.to_sync``): it comes back a duplicate, and tells it then.
+
+crm-backend sends one correction of a meter's timeline as several events (the
+steps taken back, then announced again). Each is filed as it comes; the core is
+told once, on the last one (``correction_last``: ``RoutingResult.to_sync``), or
+on the last of the second operation when the meter moves between two.
+Between two of them the meter is where nobody put it, and an ACTIVE row written
+there would make its record active in the CRM, which nothing undoes. If the
+last one never comes (parked on the DLQ), the badges stay as they were before
+the correction until the daily job writes what was filed; the parked event is
+to be replayed: the procedure lacks its step. Replayed after the last one, it
+completes the correction again.
 """
 
 from __future__ import annotations
@@ -26,7 +39,7 @@ from __future__ import annotations
 import datetime
 import json
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 
 from nats.aio.msg import Msg
 from nats.js import JetStreamContext
@@ -40,9 +53,16 @@ from core.realtime import CommunityAudience, Tier, emit
 from engine.contracts import PluginRegistry
 from engine.effects import sync
 from engine.events import CoreEvent, EventError
-from engine.routing import DuplicateEventError, RoutingResult, route_event
+from engine.routing import (
+    DuplicateEventError,
+    RoutingResult,
+    route_event,
+    still_to_tell,
+    told,
+)
 from ports.core_effects_sqlalchemy import SqlCoreEffects
 from ports.crm_engine import SqlEngineCrmRead
+from shared import audit_outbox
 from shared.const import CORE_EVENTS_SUBJECT, EventOutcome
 from worker.context import with_tenant
 
@@ -89,51 +109,80 @@ async def process_core_event(
             except DuplicateEventError:
                 if own_local:
                     await local.rollback()
+                left = await still_to_tell(local, event)
+                await _tell(local, crm, registry, event, left)
+                await _hint(event.id_community, changes=(), dossiers=left)
                 return DUPLICATE
             except EventError as exc:
                 if own_local:
                     await local.rollback()
                 logger.error("core event %s cannot be filed: %s", event.event_id, exc)
                 return POISON
-            if own_local:
-                await local.commit()
-            if result.dossiers:
-                await sync(
-                    local,
-                    crm,
-                    SqlEngineCrmRead(crm),
-                    SqlCoreEffects(crm),
-                    registry,
-                    event.id_community,
-                    result.dossiers,
-                    now=datetime.datetime.now(datetime.UTC),
-                )
+            _stage_audits(local, event, result)
+            await (local.commit() if own_local else local.flush())
+            await _tell(local, crm, registry, event, result.to_sync)
     finally:
         if own_local:
             await local.close()
         if own_crm:
             await crm.close()
 
+    # A skipped event may end a correction: the core was told of the rest.
+    dossiers = tuple(dict.fromkeys([*result.dossiers, *result.to_sync]))
+    await _hint(event.id_community, changes=result.changes, dossiers=dossiers)
     if result.outcome != EventOutcome.ROUTED:
         metrics.admin_events_skipped.add(1, {"reason": result.outcome.name.lower()})
         return SKIPPED
     metrics.admin_changes_filed.add(len(result.changes))
-    await _hint(event.id_community, result)
     return FILED
 
 
-async def _hint(id_community: int, result: RoutingResult) -> None:
+async def _tell(
+    local: AsyncSession,
+    crm: AsyncSession,
+    registry: PluginRegistry,
+    event: CoreEvent,
+    dossiers: Sequence[int],
+) -> None:
+    """The core, after the commit: the badges of these procedures, then the
+    audit lines waiting, this event's and those an outage kept. What the core
+    refuses, or a core that is down, is kept for later, never raised."""
+    if dossiers:
+        await sync(
+            local,
+            crm,
+            SqlEngineCrmRead(crm),
+            SqlCoreEffects(crm),
+            registry,
+            event.id_community,
+            dossiers,
+            now=datetime.datetime.now(datetime.UTC),
+        )
+        await told(local, event)
+        await local.commit()
+    await audit_outbox.flush(local, crm)
+
+
+def _stage_audits(local: AsyncSession, event: CoreEvent, result: RoutingResult) -> None:
+    """One audit line per note, on the procedure the change is in, in the
+    transaction that files it (``shared.audit_outbox``)."""
+    audit_outbox.stage_notes(
+        local, id_community=event.id_community, event_id=event.event_id, notes=result.notes
+    )
+
+
+async def _hint(id_community: int, *, changes: Sequence[int], dossiers: Sequence[int]) -> None:
     """Tell the community's managers to refetch. After the commit, never
     before (see ``core.realtime.emit``); never raises."""
     audience = CommunityAudience(id_community, Tier.MANAGER)
-    for change_id in result.changes:
+    for change_id in changes:
         await emit(
             topic="admin.change.detected",
             audience=audience,
             resource=("change", change_id),
             scope_community_id=id_community,
         )
-    for dossier_id in result.dossiers:
+    for dossier_id in dossiers:
         await emit(
             topic="admin.dossier.updated",
             audience=audience,

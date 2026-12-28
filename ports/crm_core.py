@@ -179,18 +179,29 @@ WARNING_KEY_ITERATION_NO_CONSUMER = "key.iteration_no_consumer"
 WARNING_KEY_ITERATIONS_TOTAL = "key.iterations_total"
 
 
+#: What the CRM stores as the share of a consumer served pro rata to its
+#: consumption: a code, never a quantity (crm-backend `keys/conformity/types.ts`).
+PRORATA_SHARE = -1.0
+
+
 @dataclass(frozen=True)
 class KeyShare:
-    """One consumer's share of an iteration, as the CRM stores it (a fraction)."""
+    """One consumer's share of an iteration, as the CRM stores it: a fraction, or
+    ``PRORATA_SHARE``."""
 
     name: str
     share: float
 
+    @property
+    def is_prorata(self) -> bool:
+        return abs(self.share - PRORATA_SHARE) < 1e-9
+
 
 @dataclass(frozen=True)
 class KeyIteration:
-    """One iteration of an allocation key: its share of the energy (a fraction)
-    and how that share is split between the consumers."""
+    """One iteration of an allocation key: its share of the energy (a fraction of
+    the WHOLE injection, so a key that hands out everything at each iteration is
+    1 / 0 / 0) and how that share is split between the consumers."""
 
     number: int
     share: float

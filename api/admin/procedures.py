@@ -49,25 +49,31 @@ from engine.activation import reconcile_activation
 from engine.baseline import brussels_today, ensure_baseline
 from engine.calendar import WorkingCalendar
 from engine.catalogue import ProcedureDefinition, response_event, step_event
-from engine.contracts import REMOVAL_KINDS, PluginRegistry, RegulatorPlugin, plugin_for
+from engine.contracts import PluginRegistry, RegulatorPlugin, plugin_for
 from engine.deadlines import due_date
-from engine.effects import InForceError, StepOverride, go_in_force, is_tracked, sync
+from engine.effects import (
+    InForceError,
+    StepOverride,
+    go_in_force,
+    pinned_row,
+    sync,
+)
 from engine.effects import plan as plan_effects
-from engine.events import BRUSSELS, DetectedChange
+from engine.events import BRUSSELS
 from engine.filing import (
-    OPEN,
     RegionOf,
     cancel_if_emptied,
     content_changed,
     context_of_procedure,
-    file_change,
     recompute,
     refile_change,
 )
 from engine.lifecycle import (
+    ENGINE_ACTOR,
     UNRESOLVED,
     EffectsNotWrittenError,
     ProcedureContext,
+    bound_to,
     close_rules,
     context_for,
     effect_date,
@@ -78,6 +84,8 @@ from engine.lifecycle import (
     start_rules,
     supply_piece,
 )
+from engine.reconcile import just_told
+from engine.refiling import NotRefilableError, file_again, refilable, still_so, whole
 from engine.signatures import (
     idempotency_key,
     latest_by_piece,
@@ -86,7 +94,9 @@ from engine.signatures import (
     request_payload,
     signable,
 )
+from engine.steps import OPEN
 from engine.templates import template_in_force
+from engine.tidying import tidy, tidy_after
 from ports.core_effects import CoreEffectsPort, EffectConflictError
 from ports.crm_core_sqlalchemy import SqlAlchemyCrmCoreRead
 from ports.crm_engine import EngineCrmRead, Episode
@@ -140,16 +150,7 @@ _READ_CHUNK_BYTES = 1024 * 1024
 _RELEASES_DEFERRED = (int(ProcedureStatus.SENT), int(ProcedureStatus.CANCELLED))
 # A piece the community has supplied: what goes out with the sending.
 _SUPPLIED = (int(ProcedureDocumentStatus.READY), int(ProcedureDocumentStatus.SIGNED))
-# What a refiled change leaves behind: its row, its life in the refused one.
-_NOT_REFILED = (
-    "episode",
-    "baseline",
-    "refiled",
-    "refiled_from",
-    "excluded",
-    "deferred",
-    "superseded_by",
-)
+_OPENING = ("community_created", "operation_created")
 
 
 # Fixed, not wall-clock: the same finals make the same archive.
@@ -320,11 +321,7 @@ class ProcedureService:
         self, id_community: int, changes: Sequence[ChangeModel]
     ) -> dict[int, Episode]:
         """The core row each change's pin names, by change id."""
-        keys = {
-            c.id: (int(pin["origin"]), c.subject_type, c.subject_ref)
-            for c in changes
-            if isinstance(pin := (c.payload_json or {}).get("episode"), dict) and "origin" in pin
-        }
+        keys = {c.id: row for c in changes if (row := pinned_row(c)) is not None}
         rows = await self._crm_read.episode_rows(id_community, list(keys.values()))
         return {change_id: rows[key] for change_id, key in keys.items() if key in rows}
 
@@ -335,11 +332,16 @@ class ProcedureService:
         state = await self._crm_read.module_state(id_community)
         period = await reconcile_activation(self._local, id_community, state, now=now)
         plugin = plugin_for(self._registry, state.regulator)
+        told: list[int] = []
         if period is not None and plugin is not None:
+            taken = period.baseline_json
             await ensure_baseline(
                 self._local, self._crm_read, plugin, period, now=now, region_of=self._region_of
             )
+            told = just_told(period, taken)
         await self._local.commit()
+        if told:  # what the photo told of the module off
+            await self._after(id_community, told)
         baseline = (period.baseline_json or {}) if period is not None else {}
         return {
             "active": period is not None,
@@ -658,8 +660,14 @@ class ProcedureService:
         changes = list(
             await self._local.scalars(
                 select(ChangeModel)
-                .where(ChangeModel.id_dossier == dossier.id)
-                .order_by(ChangeModel.id)
+                .where(
+                    ChangeModel.id_dossier == dossier.id,
+                    # Asked on the baseline's own screen.
+                    ChangeModel.status != int(ChangeStatus.PENDING),
+                )
+                # What a request is about comes first, also when it takes in
+                # meters a photo had found before it was opened.
+                .order_by(ChangeModel.kind.in_(_OPENING).desc(), ChangeModel.id)
             )
         )
         pieces = list(
@@ -981,48 +989,125 @@ class ProcedureService:
     async def defer_change(
         self, id_community: int, dossier_id: int, change_id: int, *, actor: str
     ) -> dict[str, Any]:
-        dossier, _plugin, ctx = await self._load(id_community, dossier_id)
+        dossier, plugin, ctx = await self._load(id_community, dossier_id)
         change = await self._change(dossier, change_id)
         change.status = int(ChangeStatus.DEFERRED)
         change.payload_json = {
             **change.payload_json,
             "deferred": {"by": actor, "at": self._now().isoformat()},
         }
+        # The move answering it (a comeback after this exit) waits with it, and
+        # so does the other half of a corrected step.
+        along = []
+        for bound in await bound_to(self._local, change):
+            if bound.status != int(ChangeStatus.ATTACHED):
+                continue
+            bound.status = int(ChangeStatus.DEFERRED)
+            bound.payload_json = {
+                **bound.payload_json,
+                "deferred": {
+                    "by": ENGINE_ACTOR,
+                    "at": self._now().isoformat(),
+                    "waits_with": change.id,
+                },
+            }
+            along.append(bound.id)
         today = brussels_today(self._now())
         await self._local.flush()
         await content_changed(self._local, ctx, dossier, today)
+        # So does what would tell the GRD nothing without it.
+        along, tidied = await self._along(plugin, dossier, change, along, today=today, drop=False)
         await recompute(self._local, ctx, dossier)
         await self._local.commit()
-        await self._audit(AuditActions.CHANGE_DEFERRED, dossier, {"change": change.id})
-        await self._after(id_community, [dossier_id])
+        await self._audit(
+            AuditActions.CHANGE_DEFERRED,
+            dossier,
+            {"change": change.id, **({"with": along} if along else {})},
+        )
+        await self._after(id_community, [dossier_id, *tidied])
         return await self.procedure(id_community, dossier_id)
 
     async def exclude_change(
         self, id_community: int, dossier_id: int, change_id: int, *, reason: str, actor: str
     ) -> dict[str, Any]:
-        dossier, _plugin, ctx = await self._load(id_community, dossier_id)
+        dossier, plugin, ctx = await self._load(id_community, dossier_id)
         change = await self._change(dossier, change_id)
         change.status = int(ChangeStatus.EXCLUDED)
         change.payload_json = {
             **change.payload_json,
             "excluded": {"reason": reason, "by": actor, "at": self._now().isoformat()},
         }
+        # The move answering it answers nothing the GRD will hear of: the
+        # comeback of a meter whose exit is not notified, the exit of a meter
+        # whose entry is not. Nor does the other half of a corrected step.
+        along = []
+        for bound in await bound_to(self._local, change):
+            bound.status = int(ChangeStatus.EXCLUDED)
+            bound.payload_json = {
+                **bound.payload_json,
+                "excluded": {
+                    "reason": "answers_excluded",
+                    "answers": change.id,
+                    "by": actor,
+                    "at": self._now().isoformat(),
+                },
+            }
+            along.append(bound.id)
         today = brussels_today(self._now())
         await self._local.flush()
         await content_changed(self._local, ctx, dossier, today)
-        if not await cancel_if_emptied(self._local, ctx, dossier, today):
+        # Nor does what changes nothing for the GRD without it.
+        along, tidied = await self._along(plugin, dossier, change, along, today=today, drop=True)
+        if dossier.status in OPEN and not await cancel_if_emptied(self._local, ctx, dossier, today):
             await recompute(self._local, ctx, dossier)
         await self._local.commit()
         await self._audit(
-            AuditActions.CHANGE_EXCLUDED, dossier, {"change": change.id, "reason": reason}
+            AuditActions.CHANGE_EXCLUDED,
+            dossier,
+            {"change": change.id, "reason": reason, **({"with": along} if along else {})},
         )
-        await self._after(id_community, [dossier_id])
+        await self._after(id_community, [dossier_id, *tidied])
         return await self.procedure(id_community, dossier_id)
+
+    async def _along(
+        self,
+        plugin: RegulatorPlugin,
+        dossier: DossierModel,
+        change: ChangeModel,
+        along: list[int],
+        *,
+        today: datetime.date,
+        drop: bool,
+    ) -> tuple[list[int], list[int]]:
+        """What of the draft goes with ``change``, just deferred or excluded:
+        ``along``, and what ``engine.tidying`` finds of its meter. Then the
+        procedures that one touched, this one or not."""
+        there = select(ChangeModel.id).where(
+            ChangeModel.id_community == dossier.id_community,
+            ChangeModel.id_dossier == dossier.id,
+            ChangeModel.status == change.status,
+        )
+        before = {*await self._local.scalars(there)} - set(along)
+        operation = change.id_sharing_operation
+        tidied: list[int] = []
+        if change.subject_type == int(ChangeSubjectType.METER) and operation is not None:
+            tidied = await tidy(
+                self._local,
+                plugin,
+                dossier.id_community,
+                operation,
+                change.subject_ref,
+                day=today,
+                drop=drop,
+            )
+            await self._local.refresh(dossier, ["status", "step"])
+        return sorted({*await self._local.scalars(there)} - before - {change.id}), tidied
 
     async def _release_deferred(
         self, plugin: RegulatorPlugin, dossier: DossierModel, day: datetime.date
     ) -> list[int]:
-        """The drafts the deferred changes went to."""
+        """What is attached is sent, or cancelled with its draft: the deferred
+        changes go to the family's next one. The drafts touched."""
         if dossier.status not in _RELEASES_DEFERRED:
             return []
         deferred = list(
@@ -1039,56 +1124,18 @@ class ProcedureService:
                 self._local, plugin, change, day=day, region_of=self._region_of
             )
             drafts.append(draft.id)
-        return drafts
+        tidied = await tidy_after(
+            self._local, plugin, dossier.id_community, [dossier.id, *drafts], day=day
+        )
+        return list(dict.fromkeys([*drafts, *tidied]))
 
     # -- after a refusal --------------------------------------------------------------
-
-    @staticmethod
-    def _refilable(dossier: DossierModel, changes: Sequence[ChangeModel]) -> list[ChangeModel]:
-        """A refused procedure's refused changes, or a lapsed one's still
-        attached, about a subject the core tracks, not refiled yet."""
-        wanted = {
-            int(ProcedureStatus.REFUSED): int(ChangeStatus.REFUSED),
-            int(ProcedureStatus.LAPSED): int(ChangeStatus.ATTACHED),
-        }.get(dossier.status)
-        if wanted is None:
-            return []
-        return [
-            c
-            for c in changes
-            if c.status == wanted and is_tracked(c) and not (c.payload_json or {}).get("refiled")
-        ]
-
-    async def _present(
-        self, dossier: DossierModel, changes: Sequence[ChangeModel], *, on: datetime.date
-    ) -> dict[int, bool]:
-        """Is the CRM still as each change says? An addition: the meter is in
-        the operation, the key is its key. A removal: the meter is gone."""
-        operation = dossier.id_sharing_operation
-        if operation is None or not changes:
-            return {}
-        meters = await self._crm_read.meters_in_operation(
-            dossier.id_community,
-            operation,
-            [c.subject_ref for c in changes if c.subject_type == int(ChangeSubjectType.METER)],
-            on=on,
-        )
-        key = await self._crm_read.current_key(dossier.id_community, operation, on=on)
-        present = {}
-        for change in changes:
-            if change.subject_type == int(ChangeSubjectType.KEY):
-                present[change.id] = str(key) == change.subject_ref
-            elif change.kind in REMOVAL_KINDS:
-                present[change.id] = change.subject_ref not in meters
-            else:
-                present[change.id] = change.subject_ref in meters
-        return present
 
     async def _refusal(
         self, dossier: DossierModel, ctx: ProcedureContext, changes: Sequence[ChangeModel]
     ) -> dict[str, Any] | None:
-        refilable = self._refilable(dossier, changes)
-        if not refilable:
+        offered = await refilable(self._local, dossier, changes)
+        if not offered:
             return None
         draft = await self._local.scalar(
             select(DossierModel.id).where(
@@ -1101,10 +1148,12 @@ class ProcedureService:
             )
         )
         return {
-            "changes": [c.id for c in refilable],
+            "changes": [c.id for c in offered],
             "id_sharing_operation": dossier.id_sharing_operation,
             "draft_id": draft,
-            "present": await self._present(dossier, refilable, on=brussels_today(self._now())),
+            "present": await still_so(
+                self._crm_read, dossier, offered, today=brussels_today(self._now())
+            ),
         }
 
     async def refile(
@@ -1115,11 +1164,8 @@ class ProcedureService:
         change_ids: Sequence[int] | None,
         actor: str,
     ) -> dict[str, Any]:
-        """« Corriger et renvoyer »: each refused change filed again, as a new
-        change (no source event, so UNIQUE never bites; ``refiled_from`` says
-        where it comes from), through the same filing as an event, into the
-        family's open draft. The refused one is marked ``refiled`` and stays
-        as it was, history."""
+        """« Corriger et renvoyer » (``engine.refiling``): each refused change
+        filed again into the family's open draft, a corrected step whole."""
         dossier, plugin, ctx = await self._load(id_community, dossier_id)
         changes = list(
             await self._local.scalars(
@@ -1128,71 +1174,42 @@ class ProcedureService:
                 .order_by(ChangeModel.id)
             )
         )
-        refilable = {c.id: c for c in self._refilable(dossier, changes)}
-        chosen = list(refilable.values()) if change_ids is None else []
-        for change_id in change_ids or ():
-            if change_id not in refilable:
-                raise _conflict(errors.admin.NOT_REFILABLE)
-            chosen.append(refilable[change_id])
+        offered = await refilable(self._local, dossier, changes)
+        by_id = {c.id: c for c in offered}
+        if any(change_id not in by_id for change_id in change_ids or ()):
+            raise _conflict(errors.admin.NOT_REFILABLE)
+        chosen = whole(offered if change_ids is None else [by_id[i] for i in change_ids], offered)
         if not chosen:
             raise _conflict(errors.admin.NOT_REFILABLE)
         now = self._now()
         today = brussels_today(now)
-        present = await self._present(dossier, chosen, on=today)
+        present = await still_so(self._crm_read, dossier, chosen, today=today)
         if not all(present.get(c.id) for c in chosen):
             raise _conflict(errors.admin.SUBJECT_NOT_IN_OPERATION)
-
-        drafts: list[int] = []
-        new_changes: list[int] = []
-        for change in chosen:
-            entry = next(
-                (
-                    e
-                    for e in plugin.catalogue().handling(change.kind, today)
-                    if e.definition.family == ctx.definition.family
-                ),
-                None,
+        try:
+            filed = await file_again(
+                self._local,
+                self._crm_read,
+                plugin,
+                ctx.definition.family,
+                chosen,
+                id_dossier=dossier_id,
+                at=now,
+                today=today,
+                actor=actor,
+                region_of=self._region_of,
             )
-            if entry is None:
-                raise _conflict(errors.admin.NOT_REFILABLE)
-            payload = {
-                k: v for k, v in (change.payload_json or {}).items() if k not in _NOT_REFILED
-            }
-            try:
-                filed = await file_change(
-                    self._local,
-                    plugin,
-                    entry,
-                    DetectedChange(
-                        kind=change.kind,
-                        subject_type=ChangeSubjectType(change.subject_type),
-                        subject_ref=change.subject_ref,
-                        id_sharing_operation=change.id_sharing_operation,
-                        payload={**payload, "refiled_from": change.id},
-                    ),
-                    id_community=id_community,
-                    day=today,
-                    at=now,
-                    source_event_id=None,
-                    region_of=self._region_of,
-                    context={"reason": "refiled", "from": dossier_id},
-                )
-            except IntegrityError:
-                await self._local.rollback()
-                raise _conflict(errors.admin.DRAFT_EXISTS) from None
-            if filed is None:
-                raise _conflict(errors.admin.NOT_REFILABLE)
-            drafts.append(filed[0])
-            new_changes.append(filed[1])
-            change.payload_json = {
-                **(change.payload_json or {}),
-                "refiled": {
-                    "into": filed[0],
-                    "change": filed[1],
-                    "by": actor,
-                    "at": now.isoformat(),
-                },
-            }
+        except NotRefilableError:
+            await self._local.rollback()
+            raise _conflict(errors.admin.NOT_REFILABLE) from None
+        except IntegrityError:
+            await self._local.rollback()
+            raise _conflict(errors.admin.DRAFT_EXISTS) from None
+        drafts = [draft for draft, _change in filed]
+        new_changes = [change for _draft, change in filed]
+        tidied = await tidy_after(
+            self._local, plugin, id_community, sorted(set(drafts)), day=today, drop=False
+        )
         await self._local.commit()
         await self._audit_ids(
             AuditActions.DOSSIER_UPDATED,
@@ -1200,7 +1217,7 @@ class ProcedureService:
             dossier_id,
             {"refiled": [c.id for c in chosen], "into": sorted(set(drafts))},
         )
-        await self._after(id_community, [dossier_id, *drafts])
+        await self._after(id_community, list(dict.fromkeys([dossier_id, *drafts, *tidied])))
         return {"id_dossier": drafts[-1], "changes": new_changes}
 
     # -- steps ----------------------------------------------------------------------
@@ -1345,6 +1362,7 @@ class ProcedureService:
             dossier_id,
             {"to_step": to_step, "reason": reason, "effective_date": effective.isoformat()},
         )
+        await self._local.commit()  # who was told
         await notify.flush_realtime()
         await self._after(id_community, [dossier_id])
         return await self.procedure(id_community, dossier_id)

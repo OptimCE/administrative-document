@@ -63,6 +63,11 @@ class ProductionChain(IntEnum):
 # The form vocabularies, verbatim.
 # ---------------------------------------------------------------------------
 
+#: A consumer's share of an iteration when it follows its consumption: « Clé
+#: dynamique au prorata » in the dropdowns of the CWaPE's sharing notification and
+#: modification forms, without « Clé ». The app names it the same way.
+PRORATA_KEY_LABEL = "Dynamique au prorata"
+
 #: "Gestionnaire de Réseau" — the network operators the forms accept, verbatim:
 #: the five Walloon DSOs plus ELIA. Elia is NOT a DSO: it is the local
 #: transmission system operator (GRTL, 30-70 kV) in Wallonia. It stays here

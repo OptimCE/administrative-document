@@ -74,11 +74,19 @@ from domain.regions import region_for_regulator
 from engine.activation import reconcile_activation
 from engine.baseline import brussels_today, ensure_baseline
 from engine.contracts import PluginRegistry, RegulatorPlugin, plugin_for
-from engine.effects import InForceError, go_in_force, sync, tracked_dossiers
-from engine.filing import RegionOf
+from engine.effects import (
+    InForceError,
+    go_in_force,
+    mark_told,
+    sync,
+    tracked_dossiers,
+    untold_late_entries,
+)
+from engine.filing import RegionOf, cancel_emptied
 from engine.jobs import Chase, chase_deadlines, due_effects, open_calendar_procedures
 from ports.core_effects_sqlalchemy import SqlCoreEffects
 from ports.crm_engine import SqlEngineCrmRead
+from shared import audit_outbox
 from shared.const import DeadlineParty
 from shared.models.local_models import (
     DeadlineModel,
@@ -86,7 +94,7 @@ from shared.models.local_models import (
     ModuleActivationModel,
     ProcedureDefinitionModel,
 )
-from shared.procedure_notifications import effect_applied
+from shared.procedure_notifications import effect_applied, meters_now_active
 from worker.context import with_tenant
 from worker.digest import send_digests
 
@@ -144,6 +152,7 @@ async def run_daily_jobs(
     report = DailyReport()
     ran: dict[int, RegulatorPlugin] = {}
     try:
+        await audit_outbox.flush(local, crm)  # what a crash left, whatever the community
         for id_community in await _communities_unscoped(local, SqlEngineCrmRead(crm)):
             report.communities += 1
             try:
@@ -229,7 +238,7 @@ async def _run_for(
 
     # 4. The effects due, core first, one procedure at a time.
     effect_dates = await _effect_dates(local, effects)
-    applied = []
+    applied: list[tuple[int, datetime.date]] = []
     for procedure_id, effective in effect_dates:
         try:
             refused = await go_in_force(
@@ -258,10 +267,16 @@ async def _run_for(
             report.effects_blocked += 1
         else:
             report.effects_applied += 1
-            applied.append(procedure_id)
-            await _told_in_force(local, crm, procedure_id, effective)
+            applied.append((procedure_id, effective))
+    # Told once they are all in force: an entry and the correction that takes
+    # it back may take effect the same day.
+    for procedure_id, effective in applied:
+        await _told_in_force(local, crm, procedure_id, effective)
 
-    # 5. The reconciliation of the badges, procedure by procedure.
+    # 5. The reconciliation of the badges, procedure by procedure. A draft
+    #    emptied by a correction whose last event never came goes first.
+    emptied = await cancel_emptied(local, plugin, id_community, day=today)
+    await local.commit()
     for procedure_id in await tracked_dossiers(local, id_community):
         if await sync(
             local,
@@ -274,10 +289,34 @@ async def _run_for(
             now=now,
         ):
             report.reconciled += 1
+    # 6. The members of entries dated after their effect date, written today
+    #    (or by any sync since the last run): told once.
+    arrived = await untold_late_entries(local, id_community)
+    if arrived and await _told_active(local, crm, id_community, arrived):
+        await mark_told(local, id_community, arrived, on=today)
+        await local.commit()
 
     await notify.flush_realtime()
-    await _hint(id_community, [*opened, *applied], due)
+    await _hint(id_community, [*opened, *emptied, *(i for i, _day in applied)], due)
     return plugin
+
+
+async def _told_active(
+    local: AsyncSession, crm: AsyncSession, id_community: int, change_ids: list[int]
+) -> bool:
+    """In-app: the members whose meters an entry dated after its effect date
+    made active. A failure costs the notice of this run (retried the next)."""
+    notify = NotificationService(crm)
+    try:
+        await meters_now_active(notify, local, crm, id_community, change_ids)
+        await crm.commit()
+    except Exception:
+        logger.exception("meter-active notices of changes %s not sent", change_ids)
+        await crm.rollback()
+        await local.rollback()
+        return False
+    await notify.flush_realtime()
+    return True
 
 
 async def _told_in_force(
@@ -289,9 +328,11 @@ async def _told_in_force(
     try:
         await effect_applied(notify, local, crm, procedure_id, effective_date=effective)
         await crm.commit()
+        await local.commit()
     except Exception:
         logger.exception("in-force notice of procedure %s not sent", procedure_id)
         await crm.rollback()
+        await local.rollback()
         return
     await notify.flush_realtime()
 

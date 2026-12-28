@@ -112,7 +112,7 @@ async def attribute_meter(
     id_sharing_operation: int,
     id_member: int | None = None,
     status: int = 1,
-    client_type: int | None = 1,
+    client_type: int = 1,
     injection_status: int | None = None,
     production_chain: int | None = None,
     generating_capacity: float | None = None,

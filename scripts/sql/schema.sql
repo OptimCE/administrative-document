@@ -1100,17 +1100,45 @@ CREATE TRIGGER trg_change_updated_at BEFORE UPDATE ON change
 -- Every core event the consumer has handled, INCLUDING the ones acknowledged
 -- without creating anything (module disabled, regulator without a plugin, …).
 -- It is the consumer's idempotency key: a redelivered event finds its row and
--- is acknowledged again, and nothing else happens.
+-- is acknowledged again, and nothing else happens, but for what its worker died
+-- before telling the core (to_sync: the procedures left; NULL: nothing).
+-- ends_correction: the correction it was the last event of, in its operation
+-- ('<correction_id>:<operation>').
 CREATE TABLE IF NOT EXISTS processed_event (
     event_id     UUID         PRIMARY KEY,
     id_community INTEGER      NOT NULL,
     event_type   VARCHAR(64)  NOT NULL,
     outcome      SMALLINT     NOT NULL,   -- EventOutcome
-    processed_at TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+    processed_at TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    to_sync      INTEGER[],
+    ends_correction VARCHAR(128)
 );
+-- Migration 0008.
+ALTER TABLE processed_event ADD COLUMN IF NOT EXISTS to_sync INTEGER[];
+ALTER TABLE processed_event ADD COLUMN IF NOT EXISTS ends_correction VARCHAR(128);
 
 CREATE INDEX IF NOT EXISTS ix_processed_event_community
     ON processed_event (id_community, processed_at);
+CREATE INDEX IF NOT EXISTS ix_processed_event_correction
+    ON processed_event (id_community, ends_correction)
+    WHERE ends_correction IS NOT NULL;
+
+-- ---- audit_outbox ----------------------------------------------------------
+-- What the worker must audit in the core (crm_db.audit_log), written in the
+-- transaction of the change it describes and cleared once the core has it: a
+-- crash between the two commits loses no line (shared/audit_outbox.py). Empty
+-- at rest. Migration 0008.
+CREATE TABLE IF NOT EXISTS audit_outbox (
+    id              BIGSERIAL    PRIMARY KEY,
+    id_community    INTEGER      NOT NULL,
+    idempotency_key VARCHAR(128) NOT NULL,   -- audit_log.idempotency_key
+    action          VARCHAR(128) NOT NULL,
+    entity_type     VARCHAR(64)  NOT NULL,
+    entity_id       VARCHAR(64)  NOT NULL,
+    payload_json    JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    occurred_at     TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_audit_outbox_key UNIQUE (idempotency_key)
+);
 
 -- ---- module_activation -----------------------------------------------------
 -- One row per period during which the module was active for a community. The

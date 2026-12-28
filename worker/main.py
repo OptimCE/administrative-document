@@ -21,13 +21,19 @@ import pathlib
 import signal
 import sys
 
-from core.database.database import AsyncSessionLocalFactory, crm_engine, local_engine
+from core.database.database import (
+    AsyncSessionCRMFactory,
+    AsyncSessionLocalFactory,
+    crm_engine,
+    local_engine,
+)
 from core.logging import configure_logging
 from core.queue.init import close_nats, get_jetstream, init_nats
 from core.realtime import log_realtime_state
 from core.tracing import setup_tracer_provider
 from engine.catalogue_sync import sync_registry
 from regulators.registry import REGISTRY
+from shared import audit_outbox
 from worker import dispatcher
 from worker.inbound import run_inbound_poller
 from worker.scheduler import run_deadline_scheduler
@@ -104,6 +110,10 @@ async def main() -> None:
     # Before consuming anything, like the API: the worker files changes into
     # procedures that point at these rows. A conflict raises and stops it.
     await sync_registry(AsyncSessionLocalFactory, REGISTRY)
+
+    # The audit lines a crash left between the two databases. Never raises.
+    async with AsyncSessionLocalFactory() as local, AsyncSessionCRMFactory() as crm:
+        await audit_outbox.flush(local, crm)
 
     await _connect_nats_with_retry()
     js = get_jetstream()

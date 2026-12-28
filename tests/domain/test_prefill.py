@@ -885,6 +885,54 @@ class TestTheDsoConventionKnowsTheProcedure:
         assert snapshot["grid_operator_name"] == "Gaselwest"
 
 
+class TestCarryOverOfAKey:
+    """A key's rows have neither member nor EAN: an iteration is known by its
+    number, a consumer by its name in it. Unmatched, a corrected row came back
+    beside the CRM's: the same iteration twice, with two figures."""
+
+    @staticmethod
+    def _shares(*rows: tuple[int, str, object]) -> list[dict]:
+        return [{"iteration": it, "consommateur": name, "part": part} for it, name, part in rows]
+
+    def test_a_corrected_figure_replaces_the_crms(self):
+        fresh = {"iterations": [{"iteration": 1, "part": 60.0}, {"iteration": 2, "part": 100.0}]}
+        edited = {"iterations": [{"iteration": 1, "part": "50"}, {"iteration": 2, "part": 100.0}]}
+
+        assert prefill.carry_over(fresh, edited, fresh) == edited
+
+    def test_each_consumer_keeps_its_own_correction(self):
+        before = self._shares((1, "A", 60.0), (1, "B", 40.0), (2, "A", 100.0))
+        edited = self._shares((1, "A", 60.0), (1, "B", "35"), (2, "A", 100.0))
+        # The CRM changed A's share of iteration 1 since.
+        fresh = self._shares((1, "A", 65.0), (1, "B", 40.0), (2, "A", 100.0))
+
+        rows = prefill.carry_over(
+            {"key_shares": fresh}, {"key_shares": edited}, {"key_shares": before}
+        )["key_shares"]
+
+        assert rows == self._shares((1, "A", 65.0), (1, "B", "35"), (2, "A", 100.0))
+
+    def test_two_consumers_of_one_name_are_told_apart(self):
+        before = self._shares((1, "A", 60.0), (1, "A", 40.0))
+        edited = self._shares((1, "A", "55"), (1, "A", 40.0))
+
+        carried = prefill.carry_over(
+            {"key_shares": before}, {"key_shares": edited}, {"key_shares": before}
+        )
+
+        assert carried == {"key_shares": edited}
+
+    def test_a_row_added_stays_and_a_row_removed_stays_out(self):
+        before = self._shares((1, "A", 60.0), (1, "B", 40.0))
+        edited = self._shares((1, "A", 60.0), (1, "C", "40"))
+
+        carried = prefill.carry_over(
+            {"key_shares": before}, {"key_shares": edited}, {"key_shares": before}
+        )
+
+        assert carried == {"key_shares": edited}
+
+
 class TestTheKeyDescription:
     def test_iterations_and_shares_are_laid_out_as_percentages(self):
         key = AllocationKey(
@@ -907,15 +955,88 @@ class TestTheKeyDescription:
 
         assert snapshot["key_name"] == "Clé quartier"
         assert snapshot["key_since"] == "01/11/2026"
+        # 0.3 of the whole injection is all that iteration 1 left.
         assert snapshot["iterations"] == [
             {"iteration": 1, "part": 70.0},
-            {"iteration": 2, "part": 30.0},
+            {"iteration": 2, "part": 100.0},
         ]
         assert snapshot["key_shares"] == [
             {"iteration": 1, "consommateur": "École", "part": 60.0},
             {"iteration": 1, "consommateur": "Mairie", "part": 40.0},
             {"iteration": 2, "consommateur": "Ménages", "part": 100.0},
         ]
+
+    @staticmethod
+    def _sheets(*iterations: KeyIteration) -> tuple[list[dict], list[dict]]:
+        key = AllocationKey(
+            name="Clé quartier",
+            description="",
+            since=datetime.date(2026, 11, 1),
+            iterations=iterations,
+        )
+        snapshot = prefill.build_snapshot(
+            prefill.DOC_TYPE_KEY_DESCRIPTION, community=_COMMUNITY, key=key
+        )
+        return snapshot["iterations"], snapshot["key_shares"]
+
+    def _parts(self, *stored: float) -> list[float]:
+        """What the description says each iteration hands out."""
+        iterations, _shares = self._sheets(
+            *(
+                KeyIteration(number=number, share=share, consumers=(KeyShare("A", 1.0),))
+                for number, share in enumerate(stored, start=1)
+            )
+        )
+        return [row["part"] for row in iterations]
+
+    def test_a_pro_rata_share_is_the_regulators_word_never_a_number(self):
+        """The CRM stores -1 for a participant served pro rata; it once filed as
+        « -100 % » in an annex the network operator reads."""
+        _iterations, shares = self._sheets(
+            KeyIteration(
+                number=1, share=0.5, consumers=(KeyShare("École", 0.6), KeyShare("Mairie", 0.4))
+            ),
+            KeyIteration(
+                number=2, share=0.5, consumers=(KeyShare("École", -1.0), KeyShare("Mairie", -1.0))
+            ),
+        )
+
+        assert shares == [
+            {"iteration": 1, "consommateur": "École", "part": 60.0},
+            {"iteration": 1, "consommateur": "Mairie", "part": 40.0},
+            {"iteration": 2, "consommateur": "École", "part": "Dynamique au prorata"},
+            {"iteration": 2, "consommateur": "Mairie", "part": "Dynamique au prorata"},
+        ]
+
+    def test_a_share_of_nothing_stays_a_number(self):
+        """0 % is a fixed share the participants chose, not a missing one."""
+        _iterations, shares = self._sheets(
+            KeyIteration(number=1, share=1.0, consumers=(KeyShare("A", 0.0), KeyShare("B", 1.0)))
+        )
+
+        assert [row["part"] for row in shares] == [0.0, 100.0]
+
+    @pytest.mark.parametrize(
+        ("stored", "read"),
+        [
+            # Everything at each iteration: what the first consumers leave cascades.
+            ((1.0, 0.0, 0.0), [100.0, 100.0, 100.0]),
+            ((0.5, 0.3, 0.2), [50.0, 60.0, 100.0]),
+            # A key that holds some back never reaches 100 %.
+            ((0.5, 0.25), [50.0, 50.0]),
+            # Thirds stored with three decimals: the last one still hands out the rest.
+            ((0.333, 0.333, 0.333), [33.3, 49.93, 100.0]),
+            # More than there is: shown as it is, never hidden.
+            ((0.8, 0.4), [80.0, 200.0]),
+            ((1.0, 0.2), [100.0, 120.0]),
+            ((0.0, 1.0), [0.0, 100.0]),
+        ],
+    )
+    def test_an_iteration_says_its_share_of_what_is_still_available(self, stored, read):
+        """The CRM stores a part of the WHOLE injection; the app shows the share of
+        what the previous iterations left. The document says what the screen says
+        (crm-backend `keys/conformity/shares.ts`, `injectionShares`)."""
+        assert self._parts(*stored) == read
 
     def test_without_a_key_the_sheets_are_empty_for_the_reviewer(self):
         snapshot = prefill.build_snapshot(prefill.DOC_TYPE_KEY_DESCRIPTION, community=_COMMUNITY)
@@ -965,6 +1086,52 @@ class TestKeyWarnings:
         )
         # 0.7 + 0.2 + 0.1 is 0.9999999999999999 as floats: not a 99.99 % key.
         assert self._warnings(key) == ()
+
+    def test_a_pro_rata_iteration_is_totalled_by_its_share_of_the_energy(self):
+        """The -1 is its consumers', never the iteration's: no negative total."""
+        prorata = (KeyShare("A", -1.0), KeyShare("B", -1.0))
+        fixed = (KeyShare("A", 0.5), KeyShare("B", 0.5))
+
+        assert (
+            self._warnings(
+                self._key(
+                    KeyIteration(number=1, share=0.5, consumers=fixed),
+                    KeyIteration(number=2, share=0.5, consumers=prorata),
+                )
+            )
+            == ()
+        )
+        assert (
+            self._warnings(
+                self._key(
+                    KeyIteration(number=1, share=1.0, consumers=fixed),
+                    KeyIteration(number=2, share=0.0, consumers=prorata),
+                )
+            )
+            == ()
+        )
+
+        (warning,) = self._warnings(
+            self._key(
+                KeyIteration(number=1, share=0.5, consumers=fixed),
+                KeyIteration(number=2, share=0.25, consumers=prorata),
+            )
+        )
+        assert (warning.code, warning.params["total"]) == ("key.iterations_total", "75")
+
+    def test_a_total_the_crm_accepts_as_100_percent_says_nothing(self):
+        """Thirds stored with three decimals: the CRM calls that key complete
+        (tolerance 0.001), and so does the document's last iteration."""
+        thirds = [
+            KeyIteration(number=n, share=0.333, consumers=(KeyShare("A", 1.0),)) for n in (1, 2, 3)
+        ]
+        assert self._warnings(self._key(*thirds)) == ()
+
+        short = [
+            KeyIteration(number=n, share=0.33, consumers=(KeyShare("A", 1.0),)) for n in (1, 2, 3)
+        ]
+        (warning,) = self._warnings(self._key(*short))
+        assert warning.params["total"] == "99"
 
     def test_an_iteration_without_consumer_only_warns(self):
         key = self._key(

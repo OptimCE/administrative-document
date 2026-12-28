@@ -10,7 +10,7 @@ import pytest
 
 from engine.contracts import ChangeFact, ProcedureFacts
 from regulators.cwape.plugin import CwapePlugin, _condition, _members
-from shared.const import ChangeSubjectType, Channel, ProcedureScope, Recipient
+from shared.const import ChangeSubjectType, Channel, ProcedureScope, ProcedureStatus, Recipient
 
 D = datetime.date
 SEEDS = Path(__file__).resolve().parents[3] / "scripts" / "sql" / "seeds"
@@ -72,6 +72,13 @@ def test_who_receives_what_and_how(code, scope, recipient, channel):
         channel,
     )
     assert definition.family == code  # v1: one family per type
+
+
+def test_nothing_cancels_the_starting_state_by_itself():
+    """Until it is answered it only holds what is asked: to the daily job, a
+    draft with nothing in it, as those it cancels."""
+    starting = DEFINITIONS["ETAT_DE_DEPART"]
+    assert starting.automatic_edge_to("draft", ProcedureStatus.CANCELLED, None) is None
 
 
 class TestPhaseOneTriggers:

@@ -636,7 +636,7 @@ class TestAKeyDescriptionNeedsAKey:
         return world, headers, dossier_id, document_id
 
     @staticmethod
-    async def _iterations(world, key_id: int) -> None:
+    async def _iterations(world, key_id: int, consumer: float = 1.0) -> None:
         for number, share in ((1, 0.6), (2, 0.4)):
             iteration_id = (
                 await world.session.execute(
@@ -650,9 +650,9 @@ class TestAKeyDescriptionNeedsAKey:
             await world.session.execute(
                 text(
                     "INSERT INTO consumer (name, energy_allocated_percentage, id_iteration, "
-                    "id_community) VALUES ('Consumer 3', 1.0, :i, :c)"
+                    "id_community) VALUES ('Consumer 3', :s, :i, :c)"
                 ),
-                {"i": iteration_id, "c": world.id_community},
+                {"s": consumer, "i": iteration_id, "c": world.id_community},
             )
 
     @staticmethod
@@ -706,7 +706,22 @@ class TestAKeyDescriptionNeedsAKey:
         await _generate(client, headers, document_id)
 
         request = await _render(db_session, document_id)
-        assert [row["part"] for row in request.data["iterations"]] == [60.0, 40.0]
+        # 60 % of the injection, then all of what is left.
+        assert [row["part"] for row in request.data["iterations"]] == [60.0, 100.0]
+
+    async def test_a_pro_rata_key_renders_with_the_layout_that_prints_words(
+        self, client, db_session
+    ):
+        """The CRM's -1 reaches neither the snapshot nor version 1 of the layout,
+        which formats every part as a number."""
+        world, headers, _dossier_id, document_id = await self._piece_id(client, db_session)
+        await self._iterations(world, await add_key(world, "Clé prorata"), consumer=-1.0)
+
+        await _generate(client, headers, document_id)
+
+        request = await _render(db_session, document_id)
+        assert [row["part"] for row in request.data["key_shares"]] == ["Dynamique au prorata"] * 2
+        assert request.template_uri.endswith("/key_description/v2/")
 
     async def test_one_click_reports_a_piece_the_crm_emptied_as_blocked(self, client, db_session):
         world, headers, dossier_id, document_id = await self._piece_id(client, db_session)

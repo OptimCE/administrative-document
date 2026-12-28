@@ -141,20 +141,26 @@ CREATE TABLE IF NOT EXISTS meter (
     updated_at         TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+-- NOT NULLs and CHECKs are the core's (init.sql), for the columns read here. Its
+-- `rate`, NOT NULL too, is not among them, and `id_member` has no foreign key:
+-- the tests name members nobody created.
 CREATE TABLE IF NOT EXISTS meter_data (
     id                        INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    ean                       VARCHAR(64) NOT NULL REFERENCES meter (ean),
+    ean                       VARCHAR(255) NOT NULL REFERENCES meter (ean) ON DELETE CASCADE,
     id_member                 INTEGER,
-    id_sharing_operation      INTEGER,
-    status                    INTEGER,   -- 1=ACTIVE
-    client_type               INTEGER,   -- 1=Résidentiel, 2=Professionnel, 3=Industriel
-    injection_status          INTEGER,   -- 1..4, NULL for a pure consumer
-    production_chain          INTEGER,   -- 1..7
+    id_sharing_operation      INTEGER REFERENCES sharing_operation (id) ON DELETE SET NULL,
+    -- 1 active, 2 inactive, 3 waiting for the GRD, 4 for the manager
+    status                    INTEGER NOT NULL CHECK (status IN (1, 2, 3, 4)),
+    -- 1=Résidentiel, 2=Professionnel, 3=Industriel
+    client_type               INTEGER NOT NULL CHECK (client_type IN (1, 2, 3)),
+    -- NULL for a pure consumer
+    injection_status          INTEGER CHECK (injection_status IN (1, 2, 3, 4)),
+    production_chain          INTEGER CHECK (production_chain IN (1, 2, 3, 4, 5, 6, 7)),
     total_generating_capacity DOUBLE PRECISION,
     grd                       VARCHAR(255),
-    start_date                DATE,
+    start_date                DATE NOT NULL,
     end_date                  DATE,
-    id_community              INTEGER NOT NULL,
+    id_community              INTEGER NOT NULL REFERENCES community (id) ON DELETE CASCADE,
     created_at                TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at                TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -207,8 +213,13 @@ CREATE TABLE IF NOT EXISTS audit_log (
     entity_id    VARCHAR(64),
     user_id      INTEGER,
     user_email   VARCHAR(256),
-    payload      JSONB        NOT NULL DEFAULT '{}'::jsonb
+    payload      JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    idempotency_key VARCHAR(128)
 );
+-- crm-backend/database_script/2026-12-24_audit_log_idempotency_key.sql: this one
+-- decides what an insert does, so it is here.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_audit_log_idempotency_key
+    ON audit_log (idempotency_key) WHERE idempotency_key IS NOT NULL;
 
 -- ---- community_user ---------------------------------------------------------
 -- Mirrors crm-backend's community_user join table. Read to narrow a
@@ -348,8 +359,12 @@ CREATE TABLE IF NOT EXISTS regulatory_link_status (
     regulatory_ref       VARCHAR(64),
     created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    -- 2026-12-24_regulatory_episode_no.sql: the stays of one procedure.
+    episode_no           SMALLINT NOT NULL DEFAULT 1,
     CONSTRAINT ck_regulatory_link_status_code CHECK (regulatory_status BETWEEN 1 AND 9),
-    CONSTRAINT uq_regulatory_link_episode UNIQUE (id_dossier_origin, subject_type, subject_ref),
+    CONSTRAINT ck_regulatory_link_episode_no CHECK (episode_no >= 1),
+    CONSTRAINT uq_regulatory_link_episode
+        UNIQUE (id_dossier_origin, subject_type, subject_ref, episode_no),
     CONSTRAINT ck_regulatory_link_validity
         CHECK (valid_from IS NULL OR valid_to IS NULL OR valid_from <= valid_to),
     CONSTRAINT ex_regulatory_link_one_operation EXCLUDE USING gist (
@@ -362,9 +377,11 @@ CREATE INDEX IF NOT EXISTS ix_regulatory_link_operation
     ON regulatory_link_status (id_community, id_sharing_operation);
 
 -- The core's alignment trigger, verbatim: an episode written ACTIVE turns the
--- meter's waiting meter_data rows of that operation ACTIVE from valid_from
--- (crm-backend/database_script/2026-11-01_regulatory_meter_alignment.sql), so
--- the effect tests see the CRM's own status follow the procedure.
+-- waiting meter_data rows of ONE stay of the meter in that operation (those that
+-- follow one another without a day out) ACTIVE from valid_from
+-- (crm-backend/database_script/2026-11-01_regulatory_meter_alignment.sql, the
+-- function as 2026-12-24_regulatory_episode_no.sql has it), so the effect tests
+-- see the CRM's own status follow the procedure.
 CREATE OR REPLACE FUNCTION meter_data_split(p_id INT, p_at DATE) RETURNS INT
 LANGUAGE plpgsql
 SET search_path = public, pg_temp
@@ -400,19 +417,22 @@ AS $$
 DECLARE
     r        RECORD;
     v_target INT;
+    v_next   DATE;  -- the day the next row of the same stay starts on
 BEGIN
     FOR r IN
-        SELECT id, start_date, end_date
+        SELECT id, start_date, end_date, status
           FROM meter_data
          WHERE id_community = NEW.id_community
            AND id_sharing_operation = NEW.id_sharing_operation
            AND ean = NEW.subject_ref
-           AND status IN (3, 4)
            AND (end_date IS NULL OR end_date >= NEW.valid_from)
            AND (NEW.valid_to IS NULL OR start_date <= NEW.valid_to)
          ORDER BY start_date
          FOR UPDATE
     LOOP
+        EXIT WHEN r.start_date <> v_next;  -- out in between: another stay (never on the first row, v_next is NULL)
+        v_next := r.end_date + 1;
+        CONTINUE WHEN r.status NOT IN (3, 4);
         v_target := r.id;
         IF r.start_date < NEW.valid_from THEN
             v_target := meter_data_split(r.id, NEW.valid_from);

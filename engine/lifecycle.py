@@ -28,6 +28,7 @@ already has it (``effects_written``).
 from __future__ import annotations
 
 import datetime
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -37,15 +38,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from engine.calendar import WorkingCalendar
 from engine.catalogue import ProcedureDefinition, step_event
 from engine.contracts import (
-    REMOVAL_KINDS,
     TRACKED_CHANGE_KINDS,
     DocumentRequirement,
     RegulatorPlugin,
 )
 from engine.deadlines import due_date
+from engine.events import INVERSE
+from engine.steps import OUT_OF_CORRECTION, correction_of
 from engine.templates import template_in_force
 from shared.const import (
     ChangeStatus,
+    ChangeSubjectType,
     DeadlineKind,
     DeadlineStatus,
     DocOrigin,
@@ -384,11 +387,6 @@ async def move_to_step(
         )
     target = definition.step(to_step)
     await _settle_changes(session, dossier, target.common_status, effects_written=effects_written)
-    leftovers = (
-        await _exclude_leftover_removals(session, dossier)
-        if target.common_status == ProcedureStatus.REFUSED
-        else []
-    )
     event = await _journal(
         session,
         dossier,
@@ -405,67 +403,107 @@ async def move_to_step(
             session, ctx, dossier, step_event(to_step), anchor=day, journal_event_id=event.id
         )
     await refresh_next_action(session, ctx, dossier)
-    for draft in leftovers:
-        holding = await session.get(ProcedureDefinitionModel, draft.id_procedure_definition)
-        if holding is not None:
-            draft_ctx = await context_for(session, ctx.plugin, holding.code, holding.version)
-            await cancel_if_emptied(session, draft_ctx, draft, day)
+    if target.common_status in (ProcedureStatus.REFUSED, ProcedureStatus.LAPSED):
+        # What waits in a draft for a step the GRD does not have any more.
+        from engine.tidying import tidy_after  # it files, on top of this module
+
+        await tidy_after(
+            session, ctx.plugin, dossier.id_community, [dossier.id], day=day, refused=True
+        )
     return event
 
 
-async def _exclude_leftover_removals(
-    session: AsyncSession, dossier: DossierModel
-) -> list[DossierModel]:
-    """A refused addition never put the meter in the operation: a removal of
-    it still waiting (in a draft, or deferred) removes nothing, so it is
-    excluded. Returns the drafts that held one."""
-    refused = list(
-        await session.scalars(
-            select(ChangeModel).where(
-                ChangeModel.id_community == dossier.id_community,
-                ChangeModel.id_dossier == dossier.id,
-                ChangeModel.status == int(ChangeStatus.REFUSED),
-                ChangeModel.kind.in_(("meter_added", "installation_added")),
-                ChangeModel.id_sharing_operation.is_not(None),
-            )
+async def answer_of(session: AsyncSession, change: ChangeModel) -> ChangeModel | None:
+    """The move that answers ``change`` in its draft: the next change filed
+    there about the same meter, when it is the inverse (the comeback after an
+    exit, the exit after an entry), still attached or deferred. Deferring or
+    excluding ``change`` takes it along: a draft never notifies a comeback
+    without the exit it answers, nor the exit of a meter it does not add."""
+    inverse_kind = INVERSE.get(change.kind)
+    if (
+        inverse_kind is None
+        or change.subject_type != int(ChangeSubjectType.METER)
+        or change.id_dossier is None
+    ):
+        return None
+    following: ChangeModel | None = await session.scalar(
+        select(ChangeModel)
+        .where(
+            ChangeModel.id_community == change.id_community,
+            ChangeModel.id_dossier == change.id_dossier,
+            ChangeModel.id_sharing_operation.is_not_distinct_from(change.id_sharing_operation),
+            ChangeModel.subject_type == change.subject_type,
+            ChangeModel.subject_ref == change.subject_ref,
+            ChangeModel.kind.in_((change.kind, inverse_kind)),
+            ChangeModel.status.in_((int(ChangeStatus.ATTACHED), int(ChangeStatus.DEFERRED))),
+            ChangeModel.id > change.id,
         )
+        .order_by(ChangeModel.id)
+        .limit(1)
     )
-    now = datetime.datetime.now(datetime.UTC).isoformat()
-    drafts: dict[int, DossierModel] = {}
-    for addition in refused:
-        rows = await session.execute(
-            select(ChangeModel, DossierModel)
-            .outerjoin(DossierModel, DossierModel.id == ChangeModel.id_dossier)
+    if following is None or following.kind != inverse_kind:
+        return None
+    return following
+
+
+async def bound_to(session: AsyncSession, change: ChangeModel) -> list[ChangeModel]:
+    """What is deferred or excluded with ``change``, oldest first:
+
+    - of a corrected step, the other half, whichever the manager names. A step
+      the GRD already has, moved in the CRM, is filed as its take-back and the
+      step on its new day; one deleted, as the take-backs of the two steps it
+      made. One half sent alone tells the GRD a meter leaves that stays (or
+      stays that leaves). What answers the step stays: without the correction,
+      it answers the step as the GRD has it;
+    - of any other, the move that answers it (``answer_of``), that one only."""
+    held = list(
+        await session.scalars(
+            select(ChangeModel)
             .where(
-                ChangeModel.id_community == dossier.id_community,
-                ChangeModel.id_sharing_operation == addition.id_sharing_operation,
-                ChangeModel.subject_type == addition.subject_type,
-                ChangeModel.subject_ref == addition.subject_ref,
-                ChangeModel.kind.in_(list(REMOVAL_KINDS)),
-                ChangeModel.id > addition.id,
+                ChangeModel.id_community == change.id_community,
+                ChangeModel.id_dossier == change.id_dossier,
+                ChangeModel.id_sharing_operation.is_not_distinct_from(change.id_sharing_operation),
+                ChangeModel.subject_type == change.subject_type,
+                ChangeModel.subject_ref == change.subject_ref,
                 ChangeModel.status.in_((int(ChangeStatus.ATTACHED), int(ChangeStatus.DEFERRED))),
             )
+            .order_by(ChangeModel.id)
         )
-        for removal, holder in rows.tuples():
-            if removal.status == int(ChangeStatus.ATTACHED) and (
-                holder is None
-                or holder.status not in (int(ProcedureStatus.DRAFT), int(ProcedureStatus.READY))
-            ):
-                continue  # sent with its procedure: the GRD decides that one
-            removal.status = int(ChangeStatus.EXCLUDED)
-            removal.payload_json = {
-                **(removal.payload_json or {}),
-                "excluded": {
-                    "reason": "addition_refused",
-                    "addition": addition.id,
-                    "by": ENGINE_ACTOR,
-                    "at": now,
-                },
-            }
-            if holder is not None and removal.id_dossier is not None:
-                drafts[holder.id] = holder
-    await session.flush()
-    return list(drafts.values())
+    )
+    bound = with_halves(change, held)
+    if len(bound) == 1 and (answer := await answer_of(session, change)) is not None:
+        bound |= with_halves(answer, held)
+    return [bound[i] for i in sorted(bound) if i != change.id]
+
+
+def with_halves(change: ChangeModel, held: Sequence[ChangeModel]) -> dict[int, ChangeModel]:
+    """``change`` and, of ``held``, the other halves of its corrected step."""
+    found, waiting = {change.id: change}, [change]
+    while waiting:
+        current = waiting.pop()
+        for other in held:
+            if other.id not in found and _halves(other, current):
+                found[other.id] = other
+                waiting.append(other)
+    return found
+
+
+def _halves(one: ChangeModel, two: ChangeModel) -> bool:
+    """Two halves of one corrected step (``filing``: ``takes_back``, a step the
+    GRD has taken back; ``corrects``, the take-back a moved step replaces)."""
+    a, b = one.payload_json or {}, two.payload_json or {}
+
+    def correction(payload: Mapping[str, Any]) -> str | None:
+        return correction_of(payload) or payload.get(OUT_OF_CORRECTION)
+
+    if one.id == b.get("corrects") or two.id == a.get("corrects"):
+        return True
+    return (
+        a.get("takes_back") is not None
+        and b.get("takes_back") is not None
+        and correction(a) is not None
+        and correction(a) == correction(b)
+    )
 
 
 async def cancel_if_emptied(
@@ -473,17 +511,22 @@ async def cancel_if_emptied(
 ) -> bool:
     """A draft the system opened, left with no change and no file, is cancelled
     (if the catalogue lets the engine take that edge). One a person opened, or
-    worked on, stays."""
-    if dossier.opened_by != int(OpenedBy.SYSTEM) or dossier.status != int(ProcedureStatus.DRAFT):
+    worked on, stays. So does one a deferred change still waits on: that change
+    moves to the next draft when a person sends or cancels this one, and
+    nothing would file it again if the engine cancelled it."""
+    if dossier.opened_by != int(OpenedBy.SYSTEM) or dossier.status not in (
+        int(ProcedureStatus.DRAFT),
+        int(ProcedureStatus.READY),
+    ):
         return False
-    attached = await session.scalar(
+    held = await session.scalar(
         select(func.count(ChangeModel.id)).where(
             ChangeModel.id_community == dossier.id_community,
             ChangeModel.id_dossier == dossier.id,
-            ChangeModel.status == int(ChangeStatus.ATTACHED),
+            ChangeModel.status.in_((int(ChangeStatus.ATTACHED), int(ChangeStatus.DEFERRED))),
         )
     )
-    if attached:
+    if held:
         return False
     versions = await session.scalar(
         select(func.count(DocumentVersionModel.id))
@@ -492,8 +535,19 @@ async def cancel_if_emptied(
     )
     if versions:
         return False
+    context = {"reason": "compensated"}
+    if dossier.status == int(ProcedureStatus.READY) and not await take_automatic_edge(
+        # Ready still, when only deferred changes left it.
+        session,
+        ctx,
+        dossier,
+        ProcedureStatus.DRAFT,
+        day=day,
+        context=context,
+    ):
+        return False
     return await take_automatic_edge(
-        session, ctx, dossier, ProcedureStatus.CANCELLED, day=day, context={"reason": "compensated"}
+        session, ctx, dossier, ProcedureStatus.CANCELLED, day=day, context=context
     )
 
 
@@ -602,6 +656,18 @@ async def _settle_changes(
             f"procedure {dossier.id} carries tracked changes: its effects go to the core first"
         )
     now = datetime.datetime.now(datetime.UTC).isoformat()
+    # A cancelled procedure notifies nothing: the move answering one of its
+    # changes, if the manager deferred it alone, answers nothing either (the
+    # comeback of a meter whose exit is not notified, the exit of a meter not
+    # added): excluded with it, never released alone into the next draft.
+    answers: list[tuple[ChangeModel, int]] = []
+    if to == ChangeStatus.EXCLUDED:
+        for change in changes:
+            for bound in await bound_to(session, change):
+                if bound.status == int(ChangeStatus.DEFERRED) and all(
+                    bound.id != other.id for other, _answered in answers
+                ):
+                    answers.append((bound, change.id))
     for change in changes:
         change.status = int(to)
         if to == ChangeStatus.EXCLUDED:
@@ -609,6 +675,17 @@ async def _settle_changes(
                 **(change.payload_json or {}),
                 "excluded": {"reason": "procedure_cancelled", "by": ENGINE_ACTOR, "at": now},
             }
+    for answer, answered in answers:
+        answer.status = int(ChangeStatus.EXCLUDED)
+        answer.payload_json = {
+            **(answer.payload_json or {}),
+            "excluded": {
+                "reason": "answers_excluded",
+                "answers": answered,
+                "by": ENGINE_ACTOR,
+                "at": now,
+            },
+        }
     await session.flush()
 
 

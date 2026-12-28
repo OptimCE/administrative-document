@@ -21,7 +21,8 @@ from shared.const import RegulatoryStatus
 
 @dataclass(frozen=True)
 class EpisodeWrite:
-    """Absolute values for one episode, keyed by (origin, subject)."""
+    """Absolute values for one episode, keyed by (origin, subject, number of the
+    stay in that procedure)."""
 
     id_sharing_operation: int
     subject_type: int  # 1 = meter, 2 = key (the only subjects the core tracks)
@@ -34,6 +35,8 @@ class EpisodeWrite:
     # Set to move an episode another procedure opened (a meter leaving after a
     # baseline): updated by id instead of upserted by origin.
     episode_id: int | None = None
+    # A procedure may hold several stays of one meter, a row each. A key is 1.
+    episode_no: int = 1
 
 
 class EffectConflictError(Exception):
@@ -50,11 +53,13 @@ class CoreEffectsPort(Protocol):
         self, id_community: int, writes: Sequence[EpisodeWrite], *, audit_payload: dict
     ) -> int:
         """Write every episode and one audit row, in the caller's CRM
-        transaction. Raises ``EffectConflictError`` before writing anything when
-        a write would break the one-operation constraint."""
+        transaction. Raises ``EffectConflictError``, naming every meter
+        concerned, when a write would break the one-operation constraint: rows
+        may have been written by then, so the caller rolls back."""
         ...
 
     async def set_refs(self, id_community: int, refs: Sequence[tuple[int, int, str, str]]) -> int:
         """Point episodes, by (origin, subject type, subject ref), at the
-        procedure that now drives them. Idempotent."""
+        procedure that now drives them: the baseline's, one stay each.
+        Idempotent."""
         ...

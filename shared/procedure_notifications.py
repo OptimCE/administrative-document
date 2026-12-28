@@ -3,7 +3,14 @@
 - ``admin_effect.applied``: a procedure went in force and its effects reached
   the CRM; to the community's managers (spec, "Prise d'effet appliquée").
 - ``admin_meter.active``: a member's meter became active in an operation
-  through it; to the users linked to that member, in the member portal.
+  through it; to the users linked to that member, in the member portal. Sent
+  when, and only when, the meter's row is written ACTIVE, with its own day:
+  on the in-force write, or, for an entry dated after the effect date, by the
+  daily job on that day (``meters_now_active``), once every effect of the day
+  is written; once per arrival of the meter (``engine.effects.arrivals``):
+  never for an entry that takes back an exit already sent (unless the meter
+  had never come in), corrects the first day of a meter already there, or is
+  withdrawn.
 - ``admin_correspondence.recorded``: a manager recorded an answer; to the
   other managers (spec, "Réponse enregistrée").
 
@@ -32,10 +39,19 @@ from core.notifications import (
     NotificationTypes,
     UsersTarget,
 )
-from shared.const import ChangeStatus
+from engine.effects import arrivals, mark_arrivals_told, row_named
+from ports.crm_engine import RowKey, SqlEngineCrmRead
+from shared.const import ChangeStatus, RegulatoryStatus
 from shared.models.local_models import ChangeModel, DossierModel, ProcedureDefinitionModel
 
 _ADDITION = "meter_added"
+_METER = 1
+#: What a row reads from its first day on.
+_WAS_ACTIVE = (
+    int(RegulatoryStatus.ACTIVE),
+    int(RegulatoryStatus.LEAVING),
+    int(RegulatoryStatus.ENDED),
+)
 
 
 async def _procedure(local: AsyncSession, dossier_id: int) -> tuple[int, int | None, str] | None:
@@ -65,7 +81,7 @@ async def effect_applied(
     effective_date: datetime.date,
 ) -> None:
     """A procedure in force: its managers are told; each member whose meter it
-    made active is told about that meter."""
+    made active is told about that meter. The caller commits both sessions."""
     procedure = await _procedure(local, dossier_id)
     if procedure is None:
         return
@@ -82,26 +98,108 @@ async def effect_applied(
         },
     )
     additions = await local.execute(
-        select(ChangeModel.subject_ref, ChangeModel.payload_json).where(
+        select(ChangeModel.id, ChangeModel.subject_ref, ChangeModel.payload_json).where(
+            ChangeModel.id_community == id_community,
             ChangeModel.id_dossier == dossier_id,
             ChangeModel.kind == _ADDITION,
             ChangeModel.status == int(ChangeStatus.APPLIED),
         )
     )
-    meters_of: dict[int, list[str]] = {}
-    for ean, payload in additions.tuples():
-        member = (payload or {}).get("id_member")
-        if isinstance(member, int):
-            meters_of.setdefault(member, []).append(str(ean))
+    # An entry dated after the effect date is told by the daily job on its day.
+    await _tell_members(
+        notify,
+        local,
+        crm,
+        id_community,
+        id_operation,
+        [
+            (int(i), str(ean), dict(payload or {}))
+            for i, ean, payload in additions.tuples()
+            if not (payload or {}).get("late_effect")
+        ],
+    )
+
+
+async def meters_now_active(
+    notify: NotificationService,
+    local: AsyncSession,
+    crm: AsyncSession,
+    id_community: int,
+    change_ids: list[int],
+) -> None:
+    """Entries dated after their procedure's effect date, written active by the
+    daily job on their own day, or the first day it ran since: each member is
+    told then. The caller commits
+    both sessions."""
+    if not change_ids:
+        return
+    rows = await local.execute(
+        select(
+            ChangeModel.id,
+            ChangeModel.subject_ref,
+            ChangeModel.payload_json,
+            ChangeModel.id_sharing_operation,
+        )
+        .where(
+            ChangeModel.id_community == id_community,
+            ChangeModel.id.in_(sorted(change_ids)),
+            ChangeModel.kind == _ADDITION,
+            ChangeModel.status == int(ChangeStatus.APPLIED),
+        )
+        .order_by(ChangeModel.id)
+    )
+    by_operation: dict[int | None, list[tuple[int, str, dict]]] = {}
+    for change_id, ean, payload, operation in rows.tuples():
+        by_operation.setdefault(operation, []).append((int(change_id), str(ean), dict(payload)))
+    for operation, additions in by_operation.items():
+        await _tell_members(notify, local, crm, id_community, operation, additions)
+
+
+async def _tell_members(
+    notify: NotificationService,
+    local: AsyncSession,
+    crm: AsyncSession,
+    id_community: int,
+    id_operation: int | None,
+    additions: list[tuple[int, str, dict]],
+) -> None:
+    """One ``admin_meter.active`` per entry that brings its meter into the
+    operation (``effects.arrivals``) and whose row the core holds active from
+    that day: ACTIVE, or LEAVING or ENDED since. A stay that was over before the
+    daily job first ran after its first day is told all the same, late, with
+    that first day."""
+    crm_read = SqlEngineCrmRead(crm)
+    since_of = await arrivals(local, crm_read, id_community, [i for i, _ean, _p in additions])
+    wanted: list[tuple[int, RowKey, datetime.date, object]] = []
+    for change_id, ean, payload in additions:
+        key = row_named(payload, _METER, ean)
+        if key is not None and change_id in since_of:
+            wanted.append((change_id, key, since_of[change_id], payload.get("id_member")))
+    if not wanted:
+        return
+    rows = await crm_read.episode_rows(id_community, [key for _id, key, _since, _member in wanted])
+    meters_of: dict[int, list[tuple[str, datetime.date]]] = {}
+    told: dict[int, datetime.date] = {}
+    for change_id, key, since, member in wanted:
+        row = rows.get(key)
+        if (
+            row is None
+            or row.regulatory_status not in _WAS_ACTIVE
+            or row.valid_from != since
+            or not isinstance(member, int)
+        ):
+            continue
+        meters_of.setdefault(member, []).append((key[2], since))
+        told[change_id] = since
     if not meters_of:
         return
     users_of = await _users_of_members(crm, id_community, list(meters_of))
     operation = await _operation_name(crm, id_operation)
-    for member, eans in sorted(meters_of.items()):
+    for member, meters in sorted(meters_of.items()):
         users = users_of.get(member)
         if not users:
             continue
-        for ean in sorted(eans):
+        for ean, since in sorted(meters):
             await notify.publish(
                 type=NotificationTypes.ADMIN_METER_ACTIVE,
                 target=UsersTarget(user_ids=users, community_id=id_community),
@@ -110,9 +208,10 @@ async def effect_applied(
                 data={
                     "ean": ean,
                     "operation": operation,
-                    "effective_date": effective_date.isoformat(),
+                    "effective_date": since.isoformat(),
                 },
             )
+    await mark_arrivals_told(local, id_community, told)
 
 
 async def correspondence_recorded(
